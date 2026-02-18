@@ -1,4 +1,4 @@
-import type { TelegramInlineButtons } from "../../../telegram/button-types.js";
+import type { TelegramChannelData } from "../../../telegram/button-types.js";
 import { markdownToTelegramHtmlChunks } from "../../../telegram/format.js";
 import {
   parseTelegramReplyToMessageId,
@@ -53,9 +53,7 @@ export const telegramOutbound: ChannelOutboundAdapter = {
     const send = deps?.sendTelegram ?? sendMessageTelegram;
     const replyToMessageId = parseTelegramReplyToMessageId(replyToId);
     const messageThreadId = parseTelegramThreadId(threadId);
-    const telegramData = payload.channelData?.telegram as
-      | { buttons?: TelegramInlineButtons; quoteText?: string }
-      | undefined;
+    const telegramData = payload.channelData?.telegram as TelegramChannelData | undefined;
     const quoteText =
       typeof telegramData?.quoteText === "string" ? telegramData.quoteText : undefined;
     const text = payload.text ?? "";
@@ -78,6 +76,9 @@ export const telegramOutbound: ChannelOutboundAdapter = {
       const result = await send(to, text, {
         ...baseOpts,
         buttons: telegramData?.buttons,
+        replyMarkup: telegramData?.replyMarkup,
+        replyKeyboard: telegramData?.replyKeyboard,
+        removeKeyboard: telegramData?.removeKeyboard,
       });
       return { channel: "telegram", ...result };
     }
@@ -90,7 +91,14 @@ export const telegramOutbound: ChannelOutboundAdapter = {
       finalResult = await send(to, isFirst ? text : "", {
         ...baseOpts,
         mediaUrl,
-        ...(isFirst ? { buttons: telegramData?.buttons } : {}),
+        ...(isFirst
+          ? {
+              buttons: telegramData?.buttons,
+              replyMarkup: telegramData?.replyMarkup,
+              replyKeyboard: telegramData?.replyKeyboard,
+              removeKeyboard: telegramData?.removeKeyboard,
+            }
+          : {}),
       });
     }
     return { channel: "telegram", ...(finalResult ?? { messageId: "unknown", chatId: to }) };

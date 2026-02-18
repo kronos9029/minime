@@ -374,6 +374,9 @@ describe("createTelegramBot", () => {
     await handler(ctx);
     await handler(ctx);
 
+    expect(answerCallbackQuerySpy).toHaveBeenCalledTimes(2);
+    expect(answerCallbackQuerySpy).toHaveBeenNthCalledWith(1, "cb-1");
+    expect(answerCallbackQuerySpy).toHaveBeenNthCalledWith(2, "cb-1");
     expect(replySpy).toHaveBeenCalledTimes(1);
   });
   it("allows distinct callback_query ids without update_id", async () => {

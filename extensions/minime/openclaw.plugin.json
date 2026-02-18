@@ -1,0 +1,10 @@
+{
+  "id": "minime",
+  "name": "Mini-Me",
+  "description": "Mini-Me productivity assistant plugin scaffold",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

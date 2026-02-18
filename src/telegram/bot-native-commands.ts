@@ -698,6 +698,8 @@ export const registerTelegramNativeCommands = ({
             to,
             accountId,
             messageThreadId: threadSpec.id,
+            messageId: String(msg.message_id),
+            timestamp: msg.date ? msg.date * 1000 : undefined,
           });
 
           await deliverReplies({

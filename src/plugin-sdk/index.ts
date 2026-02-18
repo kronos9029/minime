@@ -74,6 +74,16 @@ export type {
   GatewayRequestHandlerOptions,
   RespondFn,
 } from "../gateway/server-methods/types.js";
+export {
+  callGateway,
+  buildGatewayConnectionDetails,
+  randomIdempotencyKey,
+} from "../gateway/call.js";
+export type {
+  CallGatewayOptions,
+  GatewayConnectionDetails,
+  ExplicitGatewayAuth,
+} from "../gateway/call.js";
 export type { PluginRuntime, RuntimeLogger } from "../plugins/runtime/types.js";
 export { normalizePluginHttpPath } from "../plugins/http-path.js";
 export { registerPluginHttpRoute } from "../plugins/http-registry.js";

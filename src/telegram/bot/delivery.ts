@@ -13,7 +13,11 @@ import { saveMediaBuffer } from "../../media/store.js";
 import type { RuntimeEnv } from "../../runtime.js";
 import { loadWebMedia } from "../../web/media.js";
 import { withTelegramApiErrorLogging } from "../api-logging.js";
-import type { TelegramInlineButtons } from "../button-types.js";
+import {
+  resolveTelegramReplyMarkup,
+  type TelegramChannelData,
+  type TelegramReplyMarkup,
+} from "../button-types.js";
 import { splitTelegramCaption } from "../caption.js";
 import {
   markdownToTelegramChunks,
@@ -109,10 +113,14 @@ export async function deliverReplies(params: {
       : reply.mediaUrl
         ? [reply.mediaUrl]
         : [];
-    const telegramData = reply.channelData?.telegram as
-      | { buttons?: TelegramInlineButtons }
-      | undefined;
-    const replyMarkup = buildInlineKeyboard(telegramData?.buttons);
+    const telegramData = reply.channelData?.telegram as TelegramChannelData | undefined;
+    const replyMarkup = resolveTelegramReplyMarkup({
+      buttons: telegramData?.buttons,
+      replyMarkup: telegramData?.replyMarkup,
+      replyKeyboard: telegramData?.replyKeyboard,
+      removeKeyboard: telegramData?.removeKeyboard,
+      buildInlineKeyboard,
+    });
     if (mediaList.length === 0) {
       const chunks = chunkText(reply.text || "");
       for (let i = 0; i < chunks.length; i += 1) {
@@ -489,7 +497,7 @@ async function sendTelegramVoiceFallbackText(opts: {
   hasReplied: boolean;
   thread?: TelegramThreadSpec | null;
   linkPreview?: boolean;
-  replyMarkup?: ReturnType<typeof buildInlineKeyboard>;
+  replyMarkup?: TelegramReplyMarkup;
   replyQuoteText?: string;
 }): Promise<boolean> {
   const chunks = opts.chunkText(opts.text);
@@ -540,7 +548,7 @@ async function sendTelegramText(
     textMode?: "markdown" | "html";
     plainText?: string;
     linkPreview?: boolean;
-    replyMarkup?: ReturnType<typeof buildInlineKeyboard>;
+    replyMarkup?: TelegramReplyMarkup;
   },
 ): Promise<number | undefined> {
   const baseParams = buildTelegramSendParams({

@@ -23,7 +23,7 @@ import type { TelegramMessageContext } from "./bot-message-context.js";
 import type { TelegramBotOptions } from "./bot.js";
 import { deliverReplies } from "./bot/delivery.js";
 import type { TelegramStreamMode } from "./bot/types.js";
-import type { TelegramInlineButtons } from "./button-types.js";
+import type { TelegramChannelData, TelegramReplyMarkup } from "./button-types.js";
 import { resolveTelegramDraftStreamingChunking } from "./draft-chunking.js";
 import { createTelegramDraftStream } from "./draft-stream.js";
 import { editMessageTelegram } from "./send.js";
@@ -33,6 +33,28 @@ const EMPTY_RESPONSE_FALLBACK = "No response generated. Please try again.";
 
 /** Minimum chars before sending first streaming message (improves push notification UX) */
 const DRAFT_MIN_INITIAL_CHARS = 30;
+
+function isInlineKeyboardMarkup(
+  markup: TelegramReplyMarkup | undefined,
+): markup is Extract<TelegramReplyMarkup, { inline_keyboard: unknown }> {
+  return Boolean(markup && typeof markup === "object" && "inline_keyboard" in markup);
+}
+
+function hasNonInlineReplyMarkup(channelData: TelegramChannelData | undefined): boolean {
+  if (!channelData) {
+    return false;
+  }
+  if (channelData.removeKeyboard === true) {
+    return true;
+  }
+  if (Array.isArray(channelData.replyKeyboard) && channelData.replyKeyboard.length > 0) {
+    return true;
+  }
+  if (channelData.replyMarkup && !isInlineKeyboardMarkup(channelData.replyMarkup)) {
+    return true;
+  }
+  return false;
+}
 
 async function resolveStickerVisionSupport(cfg: OpenClawConfig, agentId: string) {
   try {
@@ -305,9 +327,12 @@ export const dispatchTelegramMessage = async ({
             const previewMessageId = draftStream?.messageId();
             const finalText = payload.text;
             const currentPreviewText = streamMode === "block" ? draftText : lastPartialText;
-            const previewButtons = (
-              payload.channelData?.telegram as { buttons?: TelegramInlineButtons } | undefined
-            )?.buttons;
+            const telegramData = payload.channelData?.telegram as TelegramChannelData | undefined;
+            const previewButtons = telegramData?.buttons;
+            const previewReplyMarkup = isInlineKeyboardMarkup(telegramData?.replyMarkup)
+              ? telegramData.replyMarkup
+              : undefined;
+            const hasNonInlineMarkup = hasNonInlineReplyMarkup(telegramData);
             let draftStoppedForPreviewEdit = false;
             // Skip preview edit for error payloads to avoid overwriting previous content
             const canFinalizeViaPreviewEdit =
@@ -317,7 +342,8 @@ export const dispatchTelegramMessage = async ({
               finalText.length > 0 &&
               typeof previewMessageId === "number" &&
               finalText.length <= draftMaxChars &&
-              !payload.isError;
+              !payload.isError &&
+              !hasNonInlineMarkup;
             if (canFinalizeViaPreviewEdit) {
               await draftStream?.stop();
               draftStoppedForPreviewEdit = true;
@@ -337,6 +363,7 @@ export const dispatchTelegramMessage = async ({
                   accountId: route.accountId,
                   linkPreview: telegramCfg.linkPreview,
                   buttons: previewButtons,
+                  replyMarkup: previewReplyMarkup,
                 });
                 finalizedViaPreviewMessage = true;
                 deliveryState.delivered = true;
@@ -379,6 +406,7 @@ export const dispatchTelegramMessage = async ({
                   accountId: route.accountId,
                   linkPreview: telegramCfg.linkPreview,
                   buttons: previewButtons,
+                  replyMarkup: previewReplyMarkup,
                 });
                 finalizedViaPreviewMessage = true;
                 deliveryState.delivered = true;

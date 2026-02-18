@@ -4,7 +4,7 @@ import { emptyPluginConfigSchema } from "openclaw/plugin-sdk";
 const memoryCorePlugin = {
   id: "memory-core",
   name: "Memory (Core)",
-  description: "File-backed memory search tools and CLI",
+  description: "DB-backed memory search/get/put tools and CLI",
   kind: "memory",
   configSchema: emptyPluginConfigSchema(),
   register(api: OpenClawPluginApi) {
@@ -18,12 +18,16 @@ const memoryCorePlugin = {
           config: ctx.config,
           agentSessionKey: ctx.sessionKey,
         });
-        if (!memorySearchTool || !memoryGetTool) {
+        const memoryPutTool = api.runtime.tools.createMemoryPutTool({
+          config: ctx.config,
+          agentSessionKey: ctx.sessionKey,
+        });
+        if (!memorySearchTool || !memoryGetTool || !memoryPutTool) {
           return null;
         }
-        return [memorySearchTool, memoryGetTool];
+        return [memorySearchTool, memoryGetTool, memoryPutTool];
       },
-      { names: ["memory_search", "memory_get"] },
+      { names: ["memory_search", "memory_get", "memory_put"] },
     );
 
     api.registerCli(

@@ -46,21 +46,38 @@ function buildMemorySection(params: {
   if (params.isMinimal) {
     return [];
   }
-  if (!params.availableTools.has("memory_search") && !params.availableTools.has("memory_get")) {
+  const hasRecallTools =
+    params.availableTools.has("memory_search") && params.availableTools.has("memory_get");
+  const hasWriteTool = params.availableTools.has("memory_put");
+  if (!hasRecallTools && !hasWriteTool) {
     return [];
   }
   const lines = [
     "## Memory Recall",
-    "Before answering anything about prior work, decisions, dates, people, preferences, or todos: run memory_search on MEMORY.md + memory/*.md; then use memory_get to pull only the needed lines. If low confidence after search, say you checked.",
   ];
-  if (params.citationsMode === "off") {
+  if (hasRecallTools) {
     lines.push(
-      "Citations are disabled: do not mention file paths or line numbers in replies unless the user explicitly asks.",
+      "Before answering anything about prior work, decisions, dates, people, preferences, or todos: run memory_search, then memory_get only for needed lines from db/memory/* entries. If low confidence after search, say you checked.",
     );
-  } else {
+  }
+  if (hasWriteTool) {
     lines.push(
-      "Citations: include Source: <path#line> when it helps the user verify memory snippets.",
+      "When you learn durable new facts (preferences, long-lived decisions, commitments), persist them with memory_put instead of writing memory markdown files.",
     );
+  }
+  if (!hasRecallTools) {
+    lines.push("Recall tools are unavailable in this session; avoid claiming past-memory certainty.");
+  }
+  if (hasRecallTools) {
+    if (params.citationsMode === "off") {
+      lines.push(
+        "Citations are disabled: do not mention file paths or line numbers in replies unless the user explicitly asks.",
+      );
+    } else {
+      lines.push(
+        "Citations: include Source: <path#line> when it helps the user verify memory snippets.",
+      );
+    }
   }
   lines.push("");
   return lines;

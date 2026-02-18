@@ -276,6 +276,75 @@ describe("sendMessageTelegram", () => {
     });
   });
 
+  it("passes reply keyboard markup through sendMessage", async () => {
+    const chatId = "123";
+    const sendMessage = vi.fn().mockResolvedValue({
+      message_id: 33,
+      chat: { id: chatId },
+    });
+    const api = { sendMessage } as unknown as {
+      sendMessage: typeof sendMessage;
+    };
+
+    await sendMessageTelegram(chatId, "pick one", {
+      token: "tok",
+      api,
+      replyKeyboard: [[{ text: "Share location", request_location: true }]],
+    });
+
+    expect(sendMessage).toHaveBeenCalledWith(chatId, "pick one", {
+      parse_mode: "HTML",
+      reply_markup: {
+        keyboard: [[{ text: "Share location", request_location: true }]],
+      },
+    });
+  });
+
+  it("passes remove keyboard markup through sendMessage", async () => {
+    const chatId = "123";
+    const sendMessage = vi.fn().mockResolvedValue({
+      message_id: 34,
+      chat: { id: chatId },
+    });
+    const api = { sendMessage } as unknown as {
+      sendMessage: typeof sendMessage;
+    };
+
+    await sendMessageTelegram(chatId, "done", {
+      token: "tok",
+      api,
+      removeKeyboard: true,
+    });
+
+    expect(sendMessage).toHaveBeenCalledWith(chatId, "done", {
+      parse_mode: "HTML",
+      reply_markup: { remove_keyboard: true },
+    });
+  });
+
+  it("prefers explicit replyMarkup over inline buttons", async () => {
+    const chatId = "123";
+    const sendMessage = vi.fn().mockResolvedValue({
+      message_id: 35,
+      chat: { id: chatId },
+    });
+    const api = { sendMessage } as unknown as {
+      sendMessage: typeof sendMessage;
+    };
+
+    await sendMessageTelegram(chatId, "done", {
+      token: "tok",
+      api,
+      buttons: [[{ text: "Should be ignored", callback_data: "noop" }]],
+      replyMarkup: { remove_keyboard: true },
+    });
+
+    expect(sendMessage).toHaveBeenCalledWith(chatId, "done", {
+      parse_mode: "HTML",
+      reply_markup: { remove_keyboard: true },
+    });
+  });
+
   it("wraps chat-not-found with actionable context", async () => {
     const chatId = "123";
     const err = new Error("400: Bad Request: chat not found");

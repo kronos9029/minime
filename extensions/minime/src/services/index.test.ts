@@ -1,0 +1,154 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { OpenClawConfig } from "openclaw/plugin-sdk";
+import { createMinimeDbModule } from "../db/index.js";
+import { createMinimeServicesModule } from "./index.js";
+import type { MinimeModuleContext } from "../types.js";
+
+const cleanupTasks: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanupTasks.length > 0) {
+    const cleanup = cleanupTasks.pop();
+    if (!cleanup) {
+      continue;
+    }
+    await cleanup();
+  }
+  vi.restoreAllMocks();
+});
+
+async function createFixture() {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "minime-services-"));
+  cleanupTasks.push(async () => {
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
+
+  const registerService = vi.fn();
+  const logger = {
+    info: (_message: string) => {},
+    warn: (_message: string) => {},
+    error: (_message: string) => {},
+    debug: (_message: string) => {},
+  };
+
+  const runtime = {
+    state: {
+      resolveStateDir: () => stateDir,
+    },
+  } as MinimeModuleContext["runtime"];
+
+  const api = {
+    id: "minime",
+    logger,
+    runtime,
+    registerService,
+  } as unknown as MinimeModuleContext["api"];
+
+  const ctx: MinimeModuleContext = { api, logger, runtime };
+  const db = createMinimeDbModule(ctx);
+  await db.init();
+  cleanupTasks.push(async () => {
+    db.close();
+  });
+
+  return { stateDir, ctx, db, registerService };
+}
+
+function seedWorkspaceAndRuns(params: {
+  db: ReturnType<typeof createMinimeDbModule>;
+  now: number;
+}): void {
+  const repos = params.db.getRepositories();
+  repos.core.workspaces.insert({
+    id: "ws-services",
+    telegram_user_id: 9010,
+    telegram_chat_id: 9010,
+    created_at: params.now,
+    updated_at: params.now,
+  });
+  repos.reasoning.runs.insert({
+    id: "run-old",
+    workspace_id: "ws-services",
+    mode: "interactive",
+    goal: "old run",
+    context_scope: "minimal_redacted",
+    status: "success",
+    created_at: params.now - 1000,
+  });
+  repos.reasoning.runs.insert({
+    id: "run-new",
+    workspace_id: "ws-services",
+    mode: "interactive",
+    goal: "new run",
+    context_scope: "minimal_redacted",
+    status: "success",
+    created_at: params.now,
+  });
+}
+
+describe("minime services", () => {
+  it("sweeps expired reasoning outputs on service start", async () => {
+    const now = 1_000_000;
+    const fixture = await createFixture();
+    seedWorkspaceAndRuns({ db: fixture.db, now });
+    const repos = fixture.db.getRepositories();
+
+    repos.reasoning.outputs.insert({
+      id: "run-old",
+      workspace_id: "ws-services",
+      mode: "interactive",
+      status: "success",
+      output_text: "old output",
+      output_hash: "a".repeat(64),
+      created_at: now - 1000,
+      expires_at: now - 1,
+    });
+    repos.reasoning.outputs.insert({
+      id: "run-new",
+      workspace_id: "ws-services",
+      mode: "interactive",
+      status: "success",
+      output_text: "new output",
+      output_hash: "b".repeat(64),
+      created_at: now,
+      expires_at: now + 60_000,
+    });
+
+    const serviceModule = createMinimeServicesModule(fixture.ctx, {
+      db: fixture.db,
+      now: () => now,
+      sweepIntervalMs: 60_000,
+    });
+
+    await serviceModule.service.start({
+      config: {} as OpenClawConfig,
+      stateDir: fixture.stateDir,
+      logger: fixture.ctx.logger,
+    });
+    await serviceModule.service.stop?.({
+      config: {} as OpenClawConfig,
+      stateDir: fixture.stateDir,
+      logger: fixture.ctx.logger,
+    });
+
+    const outputs = repos.reasoning.outputs.listByWorkspace("ws-services");
+    expect(outputs).toHaveLength(1);
+    expect(outputs[0]?.id).toBe("run-new");
+  });
+
+  it("registers service during module init", async () => {
+    const fixture = await createFixture();
+    const serviceModule = createMinimeServicesModule(fixture.ctx, {
+      db: fixture.db,
+      now: () => Date.now(),
+      sweepIntervalMs: 60_000,
+    });
+
+    serviceModule.init();
+    expect(fixture.registerService).toHaveBeenCalledTimes(1);
+    expect(fixture.registerService).toHaveBeenCalledWith(serviceModule.service);
+  });
+});

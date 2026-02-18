@@ -244,6 +244,10 @@
   - changed-files:
       - any-glob-to-any-file:
           - "extensions/minimax-portal-auth/**"
+"extensions: minime":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "extensions/minime/**"
 "extensions: phone-control":
   - changed-files:
       - any-glob-to-any-file:

@@ -116,6 +116,7 @@ function createMockRuntime(): PluginRuntime {
     },
     tools: {
       createMemoryGetTool: vi.fn() as unknown as PluginRuntime["tools"]["createMemoryGetTool"],
+      createMemoryPutTool: vi.fn() as unknown as PluginRuntime["tools"]["createMemoryPutTool"],
       createMemorySearchTool:
         vi.fn() as unknown as PluginRuntime["tools"]["createMemorySearchTool"],
       registerMemoryCli: vi.fn() as unknown as PluginRuntime["tools"]["registerMemoryCli"],

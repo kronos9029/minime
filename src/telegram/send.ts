@@ -1,6 +1,9 @@
 import type {
+  ForceReply,
   InlineKeyboardButton,
   InlineKeyboardMarkup,
+  ReplyKeyboardMarkup,
+  ReplyKeyboardRemove,
   ReactionType,
   ReactionTypeEmoji,
 } from "@grammyjs/types";
@@ -22,7 +25,11 @@ import { loadWebMedia } from "../web/media.js";
 import { type ResolvedTelegramAccount, resolveTelegramAccount } from "./accounts.js";
 import { withTelegramApiErrorLogging } from "./api-logging.js";
 import { buildTelegramThreadParams } from "./bot/helpers.js";
-import type { TelegramInlineButtons } from "./button-types.js";
+import {
+  resolveTelegramReplyMarkup,
+  type TelegramInlineButtons,
+  type TelegramReplyKeyboard,
+} from "./button-types.js";
 import { splitTelegramCaption } from "./caption.js";
 import { resolveTelegramFetch } from "./fetch.js";
 import { renderTelegramHtmlText } from "./format.js";
@@ -61,6 +68,12 @@ type TelegramSendOpts = {
   messageThreadId?: number;
   /** Inline keyboard buttons (reply markup). */
   buttons?: TelegramInlineButtons;
+  /** Explicit Telegram reply_markup pass-through (overrides buttons/replyKeyboard/removeKeyboard). */
+  replyMarkup?: InlineKeyboardMarkup | ReplyKeyboardMarkup | ReplyKeyboardRemove | ForceReply;
+  /** Reply keyboard pass-through (`reply_markup.keyboard`). */
+  replyKeyboard?: TelegramReplyKeyboard;
+  /** Keyboard removal pass-through (`reply_markup.remove_keyboard = true`). */
+  removeKeyboard?: boolean;
 };
 
 type TelegramSendResult = {
@@ -440,7 +453,13 @@ export async function sendMessageTelegram(
   const target = parseTelegramTarget(to);
   const chatId = normalizeChatId(target.chatId);
   const mediaUrl = opts.mediaUrl?.trim();
-  const replyMarkup = buildInlineKeyboard(opts.buttons);
+  const replyMarkup = resolveTelegramReplyMarkup({
+    buttons: opts.buttons,
+    replyMarkup: opts.replyMarkup,
+    replyKeyboard: opts.replyKeyboard,
+    removeKeyboard: opts.removeKeyboard,
+    buildInlineKeyboard,
+  });
 
   const isPrivate = isTelegramPrivateChat(chatId);
   const threadParams = buildTelegramThreadReplyParams({
@@ -797,6 +816,8 @@ type TelegramEditOpts = {
   linkPreview?: boolean;
   /** Inline keyboard buttons (reply markup). Pass empty array to remove buttons. */
   buttons?: TelegramInlineButtons;
+  /** Explicit inline reply markup for editMessageText (overrides buttons). */
+  replyMarkup?: InlineKeyboardMarkup;
   /** Optional config injection to avoid global loadConfig() (improves testability). */
   cfg?: ReturnType<typeof loadConfig>;
 };
@@ -837,9 +858,11 @@ export async function editMessageTelegram(
   // - buttons === undefined → don't send reply_markup (keep existing)
   // - buttons is [] (or filters to empty) → send { inline_keyboard: [] } (remove)
   // - otherwise → send built inline keyboard
-  const shouldTouchButtons = opts.buttons !== undefined;
-  const builtKeyboard = shouldTouchButtons ? buildInlineKeyboard(opts.buttons) : undefined;
-  const replyMarkup = shouldTouchButtons ? (builtKeyboard ?? { inline_keyboard: [] }) : undefined;
+  const shouldTouchButtons = opts.buttons !== undefined || opts.replyMarkup !== undefined;
+  const builtKeyboard = opts.buttons !== undefined ? buildInlineKeyboard(opts.buttons) : undefined;
+  const replyMarkup =
+    opts.replyMarkup ??
+    (opts.buttons !== undefined ? (builtKeyboard ?? { inline_keyboard: [] }) : undefined);
 
   const editParams: Record<string, unknown> = {
     parse_mode: "HTML",

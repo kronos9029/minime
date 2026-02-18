@@ -294,6 +294,11 @@
       "title": "Memory Get",
       "detailKeys": ["path", "from", "lines"]
     },
+    "memory_put": {
+      "emoji": "💾",
+      "title": "Memory Put",
+      "detailKeys": ["path", "append"]
+    },
     "web_search": {
       "emoji": "🔎",
       "title": "Web Search",

@@ -159,6 +159,10 @@ export type PluginCommandContext = {
   accountId?: string;
   /** Thread/topic id if available */
   messageThreadId?: number;
+  /** Provider-level message identifier (for idempotency). */
+  messageId?: string;
+  /** Inbound timestamp in unix epoch ms if available. */
+  timestamp?: number;
 };
 
 /**

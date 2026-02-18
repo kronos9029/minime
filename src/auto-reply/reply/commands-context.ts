@@ -41,5 +41,7 @@ export function buildCommandContext(params: {
     commandBodyNormalized,
     from: auth.from,
     to: auth.to,
+    messageId: ctx.MessageSidFull ?? ctx.MessageSid,
+    timestamp: ctx.Timestamp,
   };
 }

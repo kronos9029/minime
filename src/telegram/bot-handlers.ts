@@ -558,9 +558,6 @@ export const registerTelegramHandlers = ({
     if (!callback) {
       return;
     }
-    if (shouldSkipUpdate(ctx)) {
-      return;
-    }
     const answerCallbackQuery =
       typeof (ctx as { answerCallbackQuery?: unknown }).answerCallbackQuery === "function"
         ? () => ctx.answerCallbackQuery()
@@ -571,6 +568,9 @@ export const registerTelegramHandlers = ({
       runtime,
       fn: answerCallbackQuery,
     }).catch(() => {});
+    if (shouldSkipUpdate(ctx)) {
+      return;
+    }
     try {
       const data = (callback.data ?? "").trim();
       const callbackMessage = callback.message;

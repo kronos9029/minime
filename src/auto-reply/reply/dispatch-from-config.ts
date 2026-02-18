@@ -184,6 +184,12 @@ export async function dispatchReplyFromConfig(params: {
             senderName: ctx.SenderName,
             senderUsername: ctx.SenderUsername,
             senderE164: ctx.SenderE164,
+            locationLat: (ctx as { LocationLat?: unknown }).LocationLat,
+            locationLon: (ctx as { LocationLon?: unknown }).LocationLon,
+            locationSource: (ctx as { LocationSource?: unknown }).LocationSource,
+            locationIsLive: (ctx as { LocationIsLive?: unknown }).LocationIsLive,
+            locationName: (ctx as { LocationName?: unknown }).LocationName,
+            locationAddress: (ctx as { LocationAddress?: unknown }).LocationAddress,
           },
         },
         {

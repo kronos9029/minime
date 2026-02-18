@@ -20,6 +20,8 @@ export type CommandContext = {
   commandBodyNormalized: string;
   from?: string;
   to?: string;
+  messageId?: string;
+  timestamp?: number;
 };
 
 export type HandleCommandsParams = {

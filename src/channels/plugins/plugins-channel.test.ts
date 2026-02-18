@@ -128,6 +128,64 @@ describe("telegramOutbound.sendPayload", () => {
     expect(secondOpts?.buttons).toBeUndefined();
     expect(result).toEqual({ channel: "telegram", messageId: "m2", chatId: "c1" });
   });
+
+  it("passes reply keyboard markup through payload channelData", async () => {
+    const sendTelegram = vi.fn(async () => ({ messageId: "m1", chatId: "c1" }));
+
+    const result = await telegramOutbound.sendPayload?.({
+      cfg: {} as OpenClawConfig,
+      to: "telegram:123",
+      text: "ignored",
+      payload: {
+        text: "Choose",
+        channelData: {
+          telegram: {
+            replyKeyboard: [[{ text: "Share location", request_location: true }]],
+          },
+        },
+      },
+      deps: { sendTelegram },
+    });
+
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+    expect(sendTelegram).toHaveBeenCalledWith(
+      "telegram:123",
+      "Choose",
+      expect.objectContaining({
+        replyKeyboard: [[{ text: "Share location", request_location: true }]],
+      }),
+    );
+    expect(result).toEqual({ channel: "telegram", messageId: "m1", chatId: "c1" });
+  });
+
+  it("passes removeKeyboard through payload channelData", async () => {
+    const sendTelegram = vi.fn(async () => ({ messageId: "m1", chatId: "c1" }));
+
+    const result = await telegramOutbound.sendPayload?.({
+      cfg: {} as OpenClawConfig,
+      to: "telegram:123",
+      text: "ignored",
+      payload: {
+        text: "Done",
+        channelData: {
+          telegram: {
+            removeKeyboard: true,
+          },
+        },
+      },
+      deps: { sendTelegram },
+    });
+
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+    expect(sendTelegram).toHaveBeenCalledWith(
+      "telegram:123",
+      "Done",
+      expect.objectContaining({
+        removeKeyboard: true,
+      }),
+    );
+    expect(result).toEqual({ channel: "telegram", messageId: "m1", chatId: "c1" });
+  });
 });
 
 describe("whatsappOutbound.resolveTarget", () => {

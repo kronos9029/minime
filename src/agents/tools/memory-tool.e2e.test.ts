@@ -1,71 +1,104 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
 
-let backend: "builtin" | "qmd" = "builtin";
-let searchImpl: () => Promise<unknown[]> = async () => [
+type DbSearchCall = {
+  dbPath: string;
+  workspaceId?: string;
+  query: string;
+};
+
+type DbGetCall = {
+  dbPath: string;
+  workspaceId?: string;
+  path: string;
+};
+
+type DbPutCall = {
+  dbPath: string;
+  workspaceId?: string;
+  path?: string;
+  content: string;
+  append?: boolean;
+};
+
+let dbSearchImpl: () => unknown[] = () => [
   {
-    path: "MEMORY.md",
+    path: "db/memory/2026-02-18.md",
     startLine: 5,
     endLine: 7,
     score: 0.9,
-    snippet: "@@ -5,3 @@\nAssistant: noted",
+    snippet: "User prefers codex CLI",
     source: "memory" as const,
   },
 ];
-let readFileImpl: () => Promise<string> = async () => "";
+let dbGetImpl: (path: string) => { path: string; text: string } = (path) => ({
+  path,
+  text: "",
+});
+let dbPutImpl: () => unknown = () => ({
+  path: "db/memory/2026-02-18.md",
+  created: true,
+  bytes: 12,
+  lines: 1,
+});
+let dbSearchCalls: DbSearchCall[] = [];
+let dbGetCalls: DbGetCall[] = [];
+let dbPutCalls: DbPutCall[] = [];
 
-const stubManager = {
-  search: vi.fn(async () => await searchImpl()),
-  readFile: vi.fn(async () => await readFileImpl()),
-  status: () => ({
-    backend,
-    files: 1,
-    chunks: 1,
-    dirty: false,
-    workspaceDir: "/workspace",
-    dbPath: "/workspace/.memory/index.sqlite",
-    provider: "builtin",
-    model: "builtin",
-    requestedProvider: "builtin",
-    sources: ["memory" as const],
-    sourceCounts: [{ source: "memory" as const, files: 1, chunks: 1 }],
-  }),
-  sync: vi.fn(),
-  probeVectorAvailability: vi.fn(async () => true),
-  close: vi.fn(),
-};
-
-vi.mock("../../memory/index.js", () => {
+vi.mock("../../memory/agent-memory-db.js", () => {
   return {
-    getMemorySearchManager: async () => ({ manager: stubManager }),
+    isDbMemoryPath: (value: string) => value.startsWith("db/memory/"),
+    searchDbMemoryEntries: (params: DbSearchCall) => {
+      dbSearchCalls.push(params);
+      return dbSearchImpl();
+    },
+    getDbMemoryEntry: (params: DbGetCall) => {
+      dbGetCalls.push(params);
+      return dbGetImpl(params.path);
+    },
+    putDbMemoryEntry: (params: DbPutCall) => {
+      dbPutCalls.push(params);
+      return dbPutImpl();
+    },
   };
 });
 
-import { createMemoryGetTool, createMemorySearchTool } from "./memory-tool.js";
+import { createMemoryGetTool, createMemoryPutTool, createMemorySearchTool } from "./memory-tool.js";
 
 function asOpenClawConfig(config: Partial<OpenClawConfig>): OpenClawConfig {
   return config as OpenClawConfig;
 }
 
+function normalizePathSlashes(value: string): string {
+  return value.replace(/\\/g, "/");
+}
+
 beforeEach(() => {
-  backend = "builtin";
-  searchImpl = async () => [
+  dbSearchImpl = () => [
     {
-      path: "MEMORY.md",
+      path: "db/memory/2026-02-18.md",
       startLine: 5,
       endLine: 7,
       score: 0.9,
-      snippet: "@@ -5,3 @@\nAssistant: noted",
+      snippet: "User prefers codex CLI",
       source: "memory" as const,
     },
   ];
-  readFileImpl = async () => "";
+  dbGetImpl = (path) => ({ path, text: "" });
+  dbPutImpl = () => ({
+    path: "db/memory/2026-02-18.md",
+    created: true,
+    bytes: 12,
+    lines: 1,
+  });
+  dbSearchCalls = [];
+  dbGetCalls = [];
+  dbPutCalls = [];
   vi.clearAllMocks();
 });
 
 describe("memory search citations", () => {
   it("appends source information when citations are enabled", async () => {
-    backend = "builtin";
     const cfg = asOpenClawConfig({
       memory: { citations: "on" },
       agents: { list: [{ id: "main", default: true }] },
@@ -76,12 +109,11 @@ describe("memory search citations", () => {
     }
     const result = await tool.execute("call_citations_on", { query: "notes" });
     const details = result.details as { results: Array<{ snippet: string; citation?: string }> };
-    expect(details.results[0]?.snippet).toMatch(/Source: MEMORY.md#L5-L7/);
-    expect(details.results[0]?.citation).toBe("MEMORY.md#L5-L7");
+    expect(details.results[0]?.snippet).toMatch(/Source: db\/memory\/2026-02-18.md#L5-L7/);
+    expect(details.results[0]?.citation).toBe("db/memory/2026-02-18.md#L5-L7");
   });
 
   it("leaves snippet untouched when citations are off", async () => {
-    backend = "builtin";
     const cfg = asOpenClawConfig({
       memory: { citations: "off" },
       agents: { list: [{ id: "main", default: true }] },
@@ -96,23 +128,7 @@ describe("memory search citations", () => {
     expect(details.results[0]?.citation).toBeUndefined();
   });
 
-  it("clamps decorated snippets to qmd injected budget", async () => {
-    backend = "qmd";
-    const cfg = asOpenClawConfig({
-      memory: { citations: "on", backend: "qmd", qmd: { limits: { maxInjectedChars: 20 } } },
-      agents: { list: [{ id: "main", default: true }] },
-    });
-    const tool = createMemorySearchTool({ config: cfg });
-    if (!tool) {
-      throw new Error("tool missing");
-    }
-    const result = await tool.execute("call_citations_qmd", { query: "notes" });
-    const details = result.details as { results: Array<{ snippet: string; citation?: string }> };
-    expect(details.results[0]?.snippet.length).toBeLessThanOrEqual(20);
-  });
-
   it("honors auto mode for direct chats", async () => {
-    backend = "builtin";
     const cfg = asOpenClawConfig({
       memory: { citations: "auto" },
       agents: { list: [{ id: "main", default: true }] },
@@ -130,7 +146,6 @@ describe("memory search citations", () => {
   });
 
   it("suppresses citations for auto mode in group chats", async () => {
-    backend = "builtin";
     const cfg = asOpenClawConfig({
       memory: { citations: "auto" },
       agents: { list: [{ id: "main", default: true }] },
@@ -148,45 +163,147 @@ describe("memory search citations", () => {
   });
 });
 
-describe("memory tools", () => {
-  it("does not throw when memory_search fails (e.g. embeddings 429)", async () => {
-    searchImpl = async () => {
-      throw new Error("openai embeddings failed: 429 insufficient_quota");
+describe("memory tools (db-only)", () => {
+  it("returns db errors safely for memory_search", async () => {
+    dbSearchImpl = () => {
+      throw new Error("db busy");
     };
 
-    const cfg = { agents: { list: [{ id: "main", default: true }] } };
+    const cfg = asOpenClawConfig({
+      memory: { citations: "off" },
+      agents: { list: [{ id: "main", default: true }] },
+    });
     const tool = createMemorySearchTool({ config: cfg });
-    expect(tool).not.toBeNull();
     if (!tool) {
       throw new Error("tool missing");
     }
-
-    const result = await tool.execute("call_1", { query: "hello" });
+    const result = await tool.execute("call_db_error", { query: "hello" });
     expect(result.details).toEqual({
       results: [],
-      disabled: true,
-      error: "openai embeddings failed: 429 insufficient_quota",
+      provider: "memory-db",
+      model: "memory-db",
+      citations: "off",
+      mode: "db-only",
+      error: "db busy",
     });
   });
 
-  it("does not throw when memory_get fails", async () => {
-    readFileImpl = async () => {
-      throw new Error("path required");
-    };
-
-    const cfg = { agents: { list: [{ id: "main", default: true }] } };
+  it("rejects non db/memory path for memory_get", async () => {
+    const cfg = asOpenClawConfig({
+      agents: { list: [{ id: "main", default: true }] },
+    });
     const tool = createMemoryGetTool({ config: cfg });
-    expect(tool).not.toBeNull();
     if (!tool) {
       throw new Error("tool missing");
     }
-
-    const result = await tool.execute("call_2", { path: "memory/NOPE.md" });
+    const result = await tool.execute("call_get_non_db", { path: "MEMORY.md" });
     expect(result.details).toEqual({
-      path: "memory/NOPE.md",
+      path: "MEMORY.md",
       text: "",
       disabled: true,
-      error: "path required",
+      error: "Only db/memory/* paths are supported.",
     });
+  });
+
+  it("reads db memory entries via memory_get", async () => {
+    dbGetImpl = (path) => ({ path, text: "db note line 1\ndb note line 2" });
+    const cfg = asOpenClawConfig({
+      agents: { list: [{ id: "main", default: true }] },
+    });
+    const tool = createMemoryGetTool({ config: cfg });
+    if (!tool) {
+      throw new Error("tool missing");
+    }
+    const result = await tool.execute("call_db_get", { path: "db/memory/2026-02-18.md" });
+    expect(result.details).toEqual({
+      path: "db/memory/2026-02-18.md",
+      text: "db note line 1\ndb note line 2",
+    });
+  });
+
+  it("stores db memory entries via memory_put", async () => {
+    dbPutImpl = () => ({
+      path: "db/memory/2026-02-18.md",
+      created: false,
+      bytes: 42,
+      lines: 3,
+    });
+    const cfg = asOpenClawConfig({
+      agents: { list: [{ id: "main", default: true }] },
+    });
+    const tool = createMemoryPutTool({ config: cfg });
+    if (!tool) {
+      throw new Error("tool missing");
+    }
+    const result = await tool.execute("call_db_put", {
+      path: "db/memory/2026-02-18.md",
+      content: "durable note",
+      append: true,
+    });
+    expect(result.details).toEqual({
+      path: "db/memory/2026-02-18.md",
+      created: false,
+      bytes: 42,
+      lines: 3,
+    });
+  });
+
+  it("routes non-minime sessions to minime sqlite with global scope", async () => {
+    const cfg = asOpenClawConfig({
+      memory: { citations: "off" },
+      agents: { list: [{ id: "main", default: true }] },
+    });
+    const tool = createMemorySearchTool({
+      config: cfg,
+      agentSessionKey: "agent:main:telegram:dm:1234",
+    });
+    if (!tool) {
+      throw new Error("tool missing");
+    }
+    await tool.execute("call_db_search_global", { query: "codex" });
+
+    expect(dbSearchCalls[0]?.workspaceId).toBe("global");
+    expect(normalizePathSlashes(dbSearchCalls[0]?.dbPath ?? "")).toMatch(
+      /\/minime\/minime\.sqlite$/,
+    );
+  });
+
+  it("routes minime reasoning sessions to minime DB with workspace scoping", async () => {
+    const cfg = asOpenClawConfig({
+      memory: { citations: "off" },
+      agents: { list: [{ id: "main", default: true }] },
+    });
+    const sessionKey = "agent:main:minime-reason:interactive:ws-alpha:run-1";
+
+    const searchTool = createMemorySearchTool({ config: cfg, agentSessionKey: sessionKey });
+    if (!searchTool) {
+      throw new Error("search tool missing");
+    }
+    await searchTool.execute("call_db_search_minime", { query: "alpha" });
+
+    const getTool = createMemoryGetTool({ config: cfg, agentSessionKey: sessionKey });
+    if (!getTool) {
+      throw new Error("get tool missing");
+    }
+    await getTool.execute("call_db_get_minime", { path: "db/memory/2026-02-18.md" });
+
+    const putTool = createMemoryPutTool({ config: cfg, agentSessionKey: sessionKey });
+    if (!putTool) {
+      throw new Error("put tool missing");
+    }
+    await putTool.execute("call_db_put_minime", {
+      path: "db/memory/2026-02-18.md",
+      content: "workspace memory",
+      append: true,
+    });
+
+    expect(dbSearchCalls[0]?.workspaceId).toBe("ws-alpha");
+    expect(normalizePathSlashes(dbSearchCalls[0]?.dbPath ?? "")).toMatch(
+      /\/minime\/minime\.sqlite$/,
+    );
+    expect(dbGetCalls[0]?.workspaceId).toBe("ws-alpha");
+    expect(normalizePathSlashes(dbGetCalls[0]?.dbPath ?? "")).toMatch(/\/minime\/minime\.sqlite$/);
+    expect(dbPutCalls[0]?.workspaceId).toBe("ws-alpha");
+    expect(normalizePathSlashes(dbPutCalls[0]?.dbPath ?? "")).toMatch(/\/minime\/minime\.sqlite$/);
   });
 });
