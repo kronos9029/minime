@@ -1,5 +1,6 @@
 import type { MinimeLifecycleModule, MinimeModuleContext } from "../types.js";
 import type { MinimeDbModule } from "../db/index.js";
+import type { MinimeLearningModule } from "../learning/index.js";
 import type { MinimeReasoningModule } from "../reasoning/index.js";
 import {
   ensureMinimeDmOnly,
@@ -18,7 +19,7 @@ export type MinimeTelegramModule = MinimeLifecycleModule & {
 
 export function createMinimeTelegramModule(
   ctx: MinimeModuleContext,
-  deps: { db: MinimeDbModule; reasoning: MinimeReasoningModule },
+  deps: { db: MinimeDbModule; reasoning: MinimeReasoningModule; learning: MinimeLearningModule },
 ): MinimeTelegramModule {
   const sendStartupGreeting = async (): Promise<void> => {
     const sender = ctx.runtime.channel?.telegram?.sendMessageTelegram;
@@ -48,6 +49,7 @@ export function createMinimeTelegramModule(
   const engine = createMinimeCommandEngine(ctx, {
     db: deps.db,
     reasoning: deps.reasoning,
+    learning: deps.learning,
   });
   const registerHandlers = (): void => {
     engine.registerHandlers();

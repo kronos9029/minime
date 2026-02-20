@@ -1,11 +1,11 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "openclaw/plugin-sdk";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMinimeDbModule } from "../db/index.js";
-import { createMinimeServicesModule } from "./index.js";
 import type { MinimeModuleContext } from "../types.js";
+import { createMinimeServicesModule } from "./index.js";
 
 const cleanupTasks: Array<() => Promise<void>> = [];
 
@@ -116,6 +116,30 @@ describe("minime services", () => {
       created_at: now,
       expires_at: now + 60_000,
     });
+    repos.reasoning.actionProposals.insert({
+      id: "proposal-old",
+      workspace_id: "ws-services",
+      run_id: "run-old",
+      mode: "interactive",
+      actions_json: "[]",
+      status: "pending",
+      created_at: now - 1000,
+      expires_at: now - 1,
+      decided_at: null,
+      applied_at: null,
+    });
+    repos.reasoning.actionProposals.insert({
+      id: "proposal-new",
+      workspace_id: "ws-services",
+      run_id: "run-new",
+      mode: "interactive",
+      actions_json: "[]",
+      status: "pending",
+      created_at: now,
+      expires_at: now + 60_000,
+      decided_at: null,
+      applied_at: null,
+    });
 
     const serviceModule = createMinimeServicesModule(fixture.ctx, {
       db: fixture.db,
@@ -137,6 +161,10 @@ describe("minime services", () => {
     const outputs = repos.reasoning.outputs.listByWorkspace("ws-services");
     expect(outputs).toHaveLength(1);
     expect(outputs[0]?.id).toBe("run-new");
+
+    const proposals = repos.reasoning.actionProposals.listByWorkspace("ws-services");
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]?.id).toBe("proposal-new");
   });
 
   it("registers service during module init", async () => {

@@ -277,6 +277,25 @@ CREATE INDEX IF NOT EXISTS idx_reasoning_outputs_expires_at
 CREATE INDEX IF NOT EXISTS idx_reasoning_outputs_workspace_mode_created
   ON reasoning_outputs (workspace_id, mode, created_at DESC);
 
+-- 0009_reasoning_action_proposals
+CREATE TABLE IF NOT EXISTS reasoning_action_proposals (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES reasoning_runs(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL CHECK (mode IN ('interactive', 'learning', 'learning-batch')),
+  actions_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'applied', 'expired', 'failed')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  applied_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_reasoning_action_proposals_workspace_status_created
+  ON reasoning_action_proposals (workspace_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reasoning_action_proposals_expires_at
+  ON reasoning_action_proposals (expires_at);
+
 -- 0005_timeline_planning
 CREATE TABLE IF NOT EXISTS workspace_schedule_prefs (
   workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,

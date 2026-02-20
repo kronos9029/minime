@@ -4,12 +4,19 @@ import type { MinimeDbModule } from "../db/index.js";
 import type {
   MinimeDecisionSnapshotRow,
   MinimeMemoryRow,
+  MinimeReasoningActionProposalRow,
   MinimeReasoningRunRow,
   MinimeSolutionMemoryRow,
   MinimeSolutionOutcomeRow,
   MinimeTaskRow,
   MinimeWorkspaceRow,
 } from "../db/types.js";
+import type {
+  MinimeModelModule,
+  MinimeStructuredAction,
+  MinimeStructuredActionType,
+  MinimeStructuredResponse,
+} from "../model/index.js";
 import type { MinimeLifecycleModule, MinimeModuleContext } from "../types.js";
 
 const MIN_REASONING_TIMEOUT_MS = 8_000;
@@ -31,6 +38,8 @@ const DISTILL_STRENGTH_INCREMENT = 0.2;
 const DISTILL_MIN_NEW_STRENGTH = 1.2;
 const DISTILL_MAX_STRENGTH = 5.0;
 const MEMORY_REASONING_PATH_PREFIX = "db/memory/reasoning";
+const REASONING_ACTION_PROPOSAL_TTL_MS = 15 * 60 * 1000;
+const MAX_REASONING_ACTION_SUMMARY_LENGTH = 220;
 
 const DISTILL_INCLUDE_KEYWORDS = [
   "prioritize",
@@ -184,6 +193,31 @@ export type MinimeReasoningResult = {
   latencyMs: number;
   backend: "openclaw" | "fallback";
   outputText: string;
+  pendingActionProposalId?: string;
+  pendingActionCount?: number;
+  appliedActionCount?: number;
+};
+
+type MinimeProposalApplyResult =
+  | { status: "not_found" }
+  | { status: "expired" }
+  | { status: "rejected" }
+  | { status: "already_applied" }
+  | { status: "already_rejected" }
+  | { status: "failed"; error: string }
+  | { status: "applied"; appliedActionCount: number };
+
+type MinimeProposalRejectResult =
+  | { status: "not_found" }
+  | { status: "expired" }
+  | { status: "already_applied" }
+  | { status: "already_rejected" }
+  | { status: "rejected" };
+
+type MinimeActionExecutionResult = {
+  appliedCount: number;
+  rejectedCount: number;
+  rejectedReasons: string[];
 };
 
 export type MinimeReasoningModule = MinimeLifecycleModule & {
@@ -200,10 +234,19 @@ export type MinimeReasoningModule = MinimeLifecycleModule & {
     workspaceId: string;
     goal: string;
   }) => Promise<MinimeReasoningResult>;
+  approveActionProposal: (params: {
+    workspaceId: string;
+    proposalId: string;
+  }) => Promise<MinimeProposalApplyResult>;
+  rejectActionProposal: (params: {
+    workspaceId: string;
+    proposalId: string;
+  }) => Promise<MinimeProposalRejectResult>;
 };
 
 type MinimeReasoningDeps = {
   db: MinimeDbModule;
+  model: Pick<MinimeModelModule, "parseAndValidateStructuredOutput">;
   backend?: (request: MinimeReasoningBackendRequest) => Promise<MinimeReasoningBackendResult>;
   now?: () => number;
 };
@@ -377,16 +420,32 @@ function buildReasoningPrompt(params: {
   contextScope: MinimeReasoningContextScope;
   contextPack: MinimeReasoningContextPack;
 }) {
+  const schemaSpec = {
+    type: "object",
+    additionalProperties: false,
+    required: ["summary", "actions", "notes"],
+    properties: {
+      summary: "string",
+      actions: [
+        {
+          type: "task.create | task.update | task.start | task.done | memory.upsert | event.log",
+          summary: "string",
+          params: "object",
+        },
+      ],
+      notes: ["string"],
+    },
+  };
   return [
     "You are the Mini-Me reasoning backend.",
-    "Output plain text only. No markdown tables.",
-    "Use this exact structure:",
-    "Summary: <one short paragraph>",
-    "Actions:",
-    "- <action 1>",
-    "- <action 2>",
-    "Notes:",
-    "- <note 1>",
+    "Output JSON only. No prose, no markdown fences.",
+    "Return exactly one JSON object with shape:",
+    JSON.stringify(schemaSpec, null, 2),
+    "Rules:",
+    `- Maximum ${DISTILL_MAX_CANDIDATES} actions.`,
+    "- Use action params that can be executed directly.",
+    "- For task actions, include taskPrefix or taskId when mutating an existing task.",
+    "- Keep summary and notes concise and practical.",
     "",
     `Mode: ${params.mode}`,
     `ContextScope: ${params.contextScope}`,
@@ -535,9 +594,7 @@ function extractSectionLines(outputText: string): string[] {
     return extracted;
   }
 
-  return lines
-    .map((line) => line.replace(/^[-*]\s+/, "").trim())
-    .filter((line) => line.length > 0);
+  return lines.map((line) => line.replace(/^[-*]\s+/, "").trim()).filter((line) => line.length > 0);
 }
 
 function includesDistillKeyword(value: string): boolean {
@@ -605,10 +662,7 @@ function resolveNextMemoryStrength(existingStrength: number | null): number {
   return DISTILL_MIN_NEW_STRENGTH;
 }
 
-function buildReasoningMemoryTags(params: {
-  mode: MinimeReasoningMode;
-  runId: string;
-}): string {
+function buildReasoningMemoryTags(params: { mode: MinimeReasoningMode; runId: string }): string {
   return JSON.stringify([
     "source:reasoning",
     `mode:${params.mode}`,
@@ -663,9 +717,7 @@ function persistReasoningArtifacts(params: {
       const memoryPath = reasoningMemoryPathForCandidate(candidate);
       const existing = db
         .prepare("SELECT id, strength FROM memories WHERE workspace_id = ? AND path = ?")
-        .get(params.workspaceId, memoryPath) as
-        | { id: string; strength: number | null }
-        | undefined;
+        .get(params.workspaceId, memoryPath) as { id: string; strength: number | null } | undefined;
 
       if (existing) {
         repositories.core.memories.patchById(params.workspaceId, existing.id, {
@@ -695,6 +747,687 @@ function persistReasoningArtifacts(params: {
   params.logger.debug?.(
     `[minime/reasoning] persisted output ${params.runId} and distilled ${candidates.length} critical memories.`,
   );
+}
+
+function toJsonObjectString(value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return "{}";
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return "{}";
+  }
+}
+
+function insertWorkspaceEvent(params: {
+  dbModule: MinimeDbModule;
+  workspaceId: string;
+  type: string;
+  createdAt: number;
+  taskId?: string | null;
+  context?: Record<string, unknown>;
+  payload?: Record<string, unknown>;
+}): void {
+  params.dbModule.getRepositories().core.events.insert({
+    id: randomUUID(),
+    workspace_id: params.workspaceId,
+    task_id: params.taskId ?? null,
+    type: truncateText(compactWhitespace(params.type), MAX_EVENT_TYPE_LENGTH) || "event.unknown",
+    context_json: toJsonObjectString(params.context ?? {}),
+    payload_json: toJsonObjectString(params.payload ?? {}),
+    created_at: params.createdAt,
+  });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readStringParam(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const normalized = compactWhitespace(value);
+  return normalized || null;
+}
+
+function readNumberParam(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return null;
+  }
+  return value;
+}
+
+function readBooleanParam(value: unknown): boolean | null {
+  if (typeof value !== "boolean") {
+    return null;
+  }
+  return value;
+}
+
+function readStringArrayParam(value: unknown): string[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const normalized = value
+    .map((entry) => (typeof entry === "string" ? compactWhitespace(entry) : ""))
+    .filter((entry) => Boolean(entry));
+  return normalized.length > 0 ? normalized : null;
+}
+
+function parseDueAtParam(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.floor(value);
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value.trim());
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+function parseEstimateParam(value: unknown): number | null {
+  const numeric = readNumberParam(value);
+  if (numeric === null) {
+    return null;
+  }
+  const rounded = Math.round(numeric);
+  if (rounded < 0 || rounded > 24 * 60) {
+    return null;
+  }
+  return rounded;
+}
+
+function parsePriorityParam(value: unknown): number | null {
+  const numeric = readNumberParam(value);
+  if (numeric === null) {
+    return null;
+  }
+  const rounded = Math.round(numeric);
+  if (rounded < 1 || rounded > 4) {
+    return null;
+  }
+  return rounded;
+}
+
+function parseStrengthParam(value: unknown): number | null {
+  const numeric = readNumberParam(value);
+  if (numeric === null) {
+    return null;
+  }
+  if (numeric < 0 || numeric > 5) {
+    return null;
+  }
+  return Number(numeric.toFixed(2));
+}
+
+function normalizeStructuredResponseActions(actions: MinimeStructuredAction[]): {
+  accepted: MinimeStructuredAction[];
+  rejectedReasons: string[];
+} {
+  const accepted: MinimeStructuredAction[] = [];
+  const rejectedReasons: string[] = [];
+
+  for (const action of actions) {
+    const summary = readStringParam(action.summary);
+    if (!summary) {
+      rejectedReasons.push(`Action ${action.type} missing summary.`);
+      continue;
+    }
+    if (!isRecord(action.params)) {
+      rejectedReasons.push(`Action ${action.type} has invalid params.`);
+      continue;
+    }
+    accepted.push({
+      type: action.type,
+      summary: truncateText(summary, MAX_REASONING_ACTION_SUMMARY_LENGTH),
+      params: action.params,
+    });
+  }
+
+  return { accepted, rejectedReasons };
+}
+
+function isMutatingActionType(type: MinimeStructuredActionType): boolean {
+  return (
+    type === "task.create" ||
+    type === "task.update" ||
+    type === "task.start" ||
+    type === "task.done"
+  );
+}
+
+function renderStructuredOutputText(output: MinimeStructuredResponse): string {
+  const actionLines =
+    output.actions.length > 0
+      ? output.actions.map((action) => `- ${action.summary}`)
+      : ["- No direct action."];
+  const noteLines =
+    output.notes.length > 0 ? output.notes.map((note) => `- ${note}`) : ["- No extra notes."];
+  return [`Summary: ${output.summary}`, "Actions:", ...actionLines, "Notes:", ...noteLines].join(
+    "\n",
+  );
+}
+
+function buildSchemaRepairPrompt(params: {
+  mode: MinimeReasoningMode;
+  contextScope: MinimeReasoningContextScope;
+  goal: string;
+  contextPack: MinimeReasoningContextPack;
+  firstOutput: string;
+  errors: string[];
+}): string {
+  return [
+    buildReasoningPrompt({
+      mode: params.mode,
+      goal: params.goal,
+      contextScope: params.contextScope,
+      contextPack: params.contextPack,
+    }),
+    "",
+    "Previous response failed JSON schema validation.",
+    "Fix it and return JSON only.",
+    "Validation errors:",
+    ...params.errors.map((error) => `- ${error}`),
+    "",
+    "Previous invalid output:",
+    params.firstOutput,
+  ].join("\n");
+}
+
+function resolveTaskForAction(params: {
+  dbModule: MinimeDbModule;
+  workspaceId: string;
+  actionType: MinimeStructuredActionType;
+  actionParams: Record<string, unknown>;
+}): { ok: true; task: MinimeTaskRow } | { ok: false; reason: string } {
+  const repositories = params.dbModule.getRepositories();
+  const explicitTaskId = readStringParam(params.actionParams.taskId);
+  if (explicitTaskId) {
+    const task = repositories.core.tasks.getById(params.workspaceId, explicitTaskId);
+    if (!task) {
+      return { ok: false, reason: `${params.actionType}: taskId not found.` };
+    }
+    return { ok: true, task };
+  }
+
+  const rawPrefix = readStringParam(params.actionParams.taskPrefix);
+  if (!rawPrefix) {
+    return { ok: false, reason: `${params.actionType}: missing taskId/taskPrefix.` };
+  }
+  const prefix = rawPrefix.toLowerCase();
+  if (!/^[a-z0-9-]{1,36}$/.test(prefix)) {
+    return { ok: false, reason: `${params.actionType}: invalid taskPrefix format.` };
+  }
+
+  const db = params.dbModule.getDatabase();
+  const rows = db
+    .prepare(
+      `SELECT id
+       FROM tasks
+       WHERE workspace_id = ? AND id LIKE ?
+       ORDER BY updated_at DESC
+       LIMIT 3`,
+    )
+    .all(params.workspaceId, `${prefix}%`) as Array<{ id: string }>;
+  if (rows.length === 0) {
+    return { ok: false, reason: `${params.actionType}: taskPrefix not found.` };
+  }
+  if (rows.length > 1) {
+    return { ok: false, reason: `${params.actionType}: taskPrefix is ambiguous.` };
+  }
+  const taskId = rows[0]?.id;
+  if (!taskId) {
+    return { ok: false, reason: `${params.actionType}: taskPrefix resolve failed.` };
+  }
+  const task = repositories.core.tasks.getById(params.workspaceId, taskId);
+  if (!task) {
+    return { ok: false, reason: `${params.actionType}: resolved task not found.` };
+  }
+  return { ok: true, task };
+}
+
+function applySingleStructuredAction(params: {
+  dbModule: MinimeDbModule;
+  workspace: MinimeWorkspaceRow;
+  action: MinimeStructuredAction;
+  eventCreatedAt: number;
+}): { applied: true } | { applied: false; reason: string } {
+  const repositories = params.dbModule.getRepositories();
+  const actionParams = params.action.params;
+
+  if (!isRecord(actionParams)) {
+    return { applied: false, reason: `${params.action.type}: params must be object.` };
+  }
+
+  if (params.action.type === "task.create") {
+    const title = readStringParam(actionParams.title);
+    if (!title) {
+      return { applied: false, reason: "task.create: title is required." };
+    }
+    const dueAt = actionParams.dueAt === undefined ? null : parseDueAtParam(actionParams.dueAt);
+    if (actionParams.dueAt !== undefined && dueAt === null) {
+      return { applied: false, reason: "task.create: dueAt is invalid." };
+    }
+    const priority =
+      actionParams.priority === undefined ? 3 : parsePriorityParam(actionParams.priority);
+    if (priority === null) {
+      return { applied: false, reason: "task.create: priority must be 1..4." };
+    }
+    const estimate =
+      actionParams.estimateMin === undefined ? null : parseEstimateParam(actionParams.estimateMin);
+    if (actionParams.estimateMin !== undefined && estimate === null) {
+      return { applied: false, reason: "task.create: estimateMin is invalid." };
+    }
+    const notes = actionParams.notes === undefined ? null : readStringParam(actionParams.notes);
+    if (actionParams.notes !== undefined && notes === null) {
+      return { applied: false, reason: "task.create: notes must be a string." };
+    }
+    const tags = readStringArrayParam(actionParams.tags);
+    const project =
+      actionParams.project === undefined ? null : readStringParam(actionParams.project);
+    if (actionParams.project !== undefined && project === null) {
+      return { applied: false, reason: "task.create: project must be a string." };
+    }
+    const important =
+      actionParams.isImportant === undefined ? 0 : readBooleanParam(actionParams.isImportant);
+    if (actionParams.isImportant !== undefined && important === null) {
+      return { applied: false, reason: "task.create: isImportant must be boolean." };
+    }
+
+    const taskId = randomUUID();
+    repositories.core.tasks.insert({
+      id: taskId,
+      workspace_id: params.workspace.id,
+      title: truncateText(title, MAX_TITLE_LENGTH),
+      notes: notes ? truncateText(notes, MAX_NOTES_LENGTH) : null,
+      due_at: dueAt,
+      priority,
+      estimate_min: estimate,
+      status: "todo",
+      tags_json: JSON.stringify(tags ?? []),
+      project: project ? truncateText(project, 80) : null,
+      is_important: important ? 1 : 0,
+      created_at: params.eventCreatedAt,
+      updated_at: params.eventCreatedAt,
+    });
+    insertWorkspaceEvent({
+      dbModule: params.dbModule,
+      workspaceId: params.workspace.id,
+      type: "task.created",
+      taskId,
+      createdAt: params.eventCreatedAt,
+      payload: {
+        source: "reasoning",
+        actionType: params.action.type,
+      },
+    });
+    return { applied: true };
+  }
+
+  if (params.action.type === "task.update") {
+    const resolvedTask = resolveTaskForAction({
+      dbModule: params.dbModule,
+      workspaceId: params.workspace.id,
+      actionType: params.action.type,
+      actionParams,
+    });
+    if (!resolvedTask.ok) {
+      return { applied: false, reason: resolvedTask.reason };
+    }
+    const patch: Partial<MinimeTaskRow> = {
+      updated_at: params.eventCreatedAt,
+    };
+
+    if (actionParams.title !== undefined) {
+      const title = readStringParam(actionParams.title);
+      if (!title) {
+        return { applied: false, reason: "task.update: title must be non-empty string." };
+      }
+      patch.title = truncateText(title, MAX_TITLE_LENGTH);
+    }
+    if (actionParams.notes !== undefined) {
+      if (actionParams.notes === null) {
+        patch.notes = null;
+      } else {
+        const notes = readStringParam(actionParams.notes);
+        if (notes === null) {
+          return { applied: false, reason: "task.update: notes must be string or null." };
+        }
+        patch.notes = truncateText(notes, MAX_NOTES_LENGTH);
+      }
+    }
+    if (actionParams.priority !== undefined) {
+      const priority = parsePriorityParam(actionParams.priority);
+      if (priority === null) {
+        return { applied: false, reason: "task.update: priority must be 1..4." };
+      }
+      patch.priority = priority;
+    }
+    if (actionParams.estimateMin !== undefined) {
+      if (actionParams.estimateMin === null) {
+        patch.estimate_min = null;
+      } else {
+        const estimate = parseEstimateParam(actionParams.estimateMin);
+        if (estimate === null) {
+          return { applied: false, reason: "task.update: estimateMin is invalid." };
+        }
+        patch.estimate_min = estimate;
+      }
+    }
+    if (actionParams.dueAt !== undefined) {
+      if (actionParams.dueAt === null) {
+        patch.due_at = null;
+      } else {
+        const dueAt = parseDueAtParam(actionParams.dueAt);
+        if (dueAt === null) {
+          return { applied: false, reason: "task.update: dueAt is invalid." };
+        }
+        patch.due_at = dueAt;
+      }
+    }
+    if (actionParams.tags !== undefined) {
+      if (actionParams.tags === null) {
+        patch.tags_json = JSON.stringify([]);
+      } else {
+        const tags = readStringArrayParam(actionParams.tags);
+        if (!tags) {
+          return { applied: false, reason: "task.update: tags must be string array." };
+        }
+        patch.tags_json = JSON.stringify(tags);
+      }
+    }
+    if (actionParams.project !== undefined) {
+      if (actionParams.project === null) {
+        patch.project = null;
+      } else {
+        const project = readStringParam(actionParams.project);
+        if (project === null) {
+          return { applied: false, reason: "task.update: project must be string or null." };
+        }
+        patch.project = truncateText(project, 80);
+      }
+    }
+    if (actionParams.isImportant !== undefined) {
+      const important = readBooleanParam(actionParams.isImportant);
+      if (important === null) {
+        return { applied: false, reason: "task.update: isImportant must be boolean." };
+      }
+      patch.is_important = important ? 1 : 0;
+    }
+
+    if (Object.keys(patch).length <= 1) {
+      return { applied: false, reason: "task.update: no valid fields to update." };
+    }
+
+    repositories.core.tasks.patchById(params.workspace.id, resolvedTask.task.id, patch);
+    insertWorkspaceEvent({
+      dbModule: params.dbModule,
+      workspaceId: params.workspace.id,
+      taskId: resolvedTask.task.id,
+      type: "task.updated",
+      createdAt: params.eventCreatedAt,
+      payload: {
+        source: "reasoning",
+        actionType: params.action.type,
+      },
+    });
+    return { applied: true };
+  }
+
+  if (params.action.type === "task.start") {
+    const resolvedTask = resolveTaskForAction({
+      dbModule: params.dbModule,
+      workspaceId: params.workspace.id,
+      actionType: params.action.type,
+      actionParams,
+    });
+    if (!resolvedTask.ok) {
+      return { applied: false, reason: resolvedTask.reason };
+    }
+    repositories.core.tasks.patchById(params.workspace.id, resolvedTask.task.id, {
+      status: "in_progress",
+      started_at: resolvedTask.task.started_at ?? params.eventCreatedAt,
+      updated_at: params.eventCreatedAt,
+    });
+    const db = params.dbModule.getDatabase();
+    const openSegment = db
+      .prepare(
+        `SELECT id
+         FROM task_time_segments
+         WHERE workspace_id = ? AND task_id = ? AND segment_end IS NULL
+         LIMIT 1`,
+      )
+      .get(params.workspace.id, resolvedTask.task.id) as { id: string } | undefined;
+    if (!openSegment) {
+      repositories.core.taskTimeSegments.insert({
+        id: randomUUID(),
+        task_id: resolvedTask.task.id,
+        workspace_id: params.workspace.id,
+        segment_start: params.eventCreatedAt,
+        segment_end: null,
+        kind: "work",
+      });
+    }
+    insertWorkspaceEvent({
+      dbModule: params.dbModule,
+      workspaceId: params.workspace.id,
+      taskId: resolvedTask.task.id,
+      type: "task.started",
+      createdAt: params.eventCreatedAt,
+      payload: {
+        source: "reasoning",
+        actionType: params.action.type,
+      },
+    });
+    return { applied: true };
+  }
+
+  if (params.action.type === "task.done") {
+    const resolvedTask = resolveTaskForAction({
+      dbModule: params.dbModule,
+      workspaceId: params.workspace.id,
+      actionType: params.action.type,
+      actionParams,
+    });
+    if (!resolvedTask.ok) {
+      return { applied: false, reason: resolvedTask.reason };
+    }
+    const baseStart = resolvedTask.task.started_at ?? resolvedTask.task.created_at;
+    const actualMin = Math.max(0, Math.round((params.eventCreatedAt - baseStart) / 60_000));
+    repositories.core.tasks.patchById(params.workspace.id, resolvedTask.task.id, {
+      status: "done",
+      ended_at: params.eventCreatedAt,
+      actual_min: actualMin,
+      updated_at: params.eventCreatedAt,
+    });
+    const db = params.dbModule.getDatabase();
+    const openSegments = db
+      .prepare(
+        `SELECT id
+         FROM task_time_segments
+         WHERE workspace_id = ? AND task_id = ? AND segment_end IS NULL`,
+      )
+      .all(params.workspace.id, resolvedTask.task.id) as Array<{ id: string }>;
+    const closeSegment = db.prepare("UPDATE task_time_segments SET segment_end = ? WHERE id = ?");
+    for (const segment of openSegments) {
+      closeSegment.run(params.eventCreatedAt, segment.id);
+    }
+    insertWorkspaceEvent({
+      dbModule: params.dbModule,
+      workspaceId: params.workspace.id,
+      taskId: resolvedTask.task.id,
+      type: "task.done",
+      createdAt: params.eventCreatedAt,
+      payload: {
+        source: "reasoning",
+        actionType: params.action.type,
+        actualMin,
+      },
+    });
+    return { applied: true };
+  }
+
+  if (params.action.type === "memory.upsert") {
+    const text = readStringParam(actionParams.text);
+    if (!text) {
+      return { applied: false, reason: "memory.upsert: text is required." };
+    }
+    const tags = readStringArrayParam(actionParams.tags) ?? [];
+    const strength =
+      actionParams.strength === undefined ? 1 : parseStrengthParam(actionParams.strength);
+    if (strength === null) {
+      return { applied: false, reason: "memory.upsert: strength must be in range 0..5." };
+    }
+    const inputPath = readStringParam(actionParams.path);
+    const path = inputPath
+      ? truncateText(inputPath, 200)
+      : `db/memory/model/${hashSha256(normalizeHashInput(text)).slice(0, 16)}.md`;
+    const db = params.dbModule.getDatabase();
+    const existing = db
+      .prepare("SELECT id FROM memories WHERE workspace_id = ? AND path = ?")
+      .get(params.workspace.id, path) as { id: string } | undefined;
+    if (existing) {
+      repositories.core.memories.patchById(params.workspace.id, existing.id, {
+        text: truncateText(text, 2_000),
+        tags_json: JSON.stringify(tags),
+        strength,
+        updated_at: params.eventCreatedAt,
+      });
+    } else {
+      repositories.core.memories.insert({
+        id: randomUUID(),
+        workspace_id: params.workspace.id,
+        path,
+        kind: "memory",
+        text: truncateText(text, 2_000),
+        tags_json: JSON.stringify(tags),
+        strength,
+        created_at: params.eventCreatedAt,
+        updated_at: params.eventCreatedAt,
+        last_used_at: null,
+      });
+    }
+    insertWorkspaceEvent({
+      dbModule: params.dbModule,
+      workspaceId: params.workspace.id,
+      type: "memory.upserted",
+      createdAt: params.eventCreatedAt,
+      payload: {
+        source: "reasoning",
+        actionType: params.action.type,
+        path,
+      },
+    });
+    return { applied: true };
+  }
+
+  if (params.action.type === "event.log") {
+    const typeValue = readStringParam(actionParams.type);
+    if (!typeValue) {
+      return { applied: false, reason: "event.log: type is required." };
+    }
+    let taskId: string | null = null;
+    if (actionParams.taskId !== undefined || actionParams.taskPrefix !== undefined) {
+      const taskRef = resolveTaskForAction({
+        dbModule: params.dbModule,
+        workspaceId: params.workspace.id,
+        actionType: params.action.type,
+        actionParams,
+      });
+      if (taskRef.ok) {
+        taskId = taskRef.task.id;
+      }
+    }
+    const context = isRecord(actionParams.context) ? actionParams.context : {};
+    const payload = isRecord(actionParams.payload) ? actionParams.payload : {};
+    insertWorkspaceEvent({
+      dbModule: params.dbModule,
+      workspaceId: params.workspace.id,
+      taskId,
+      type: truncateText(typeValue, MAX_EVENT_TYPE_LENGTH),
+      createdAt: params.eventCreatedAt,
+      context,
+      payload,
+    });
+    return { applied: true };
+  }
+
+  return { applied: false, reason: `${params.action.type}: unsupported action type.` };
+}
+
+function applyStructuredActions(params: {
+  dbModule: MinimeDbModule;
+  workspace: MinimeWorkspaceRow;
+  actions: MinimeStructuredAction[];
+  eventCreatedAt: number;
+}): MinimeActionExecutionResult {
+  const rejectedReasons: string[] = [];
+  let appliedCount = 0;
+  let rejectedCount = 0;
+
+  params.dbModule.withTransaction(() => {
+    for (const action of params.actions) {
+      const outcome = applySingleStructuredAction({
+        dbModule: params.dbModule,
+        workspace: params.workspace,
+        action,
+        eventCreatedAt: params.eventCreatedAt,
+      });
+      if (outcome.applied) {
+        appliedCount += 1;
+        continue;
+      }
+      rejectedCount += 1;
+      rejectedReasons.push(outcome.reason);
+    }
+  });
+
+  return { appliedCount, rejectedCount, rejectedReasons };
+}
+
+function parseProposalActions(
+  row: MinimeReasoningActionProposalRow,
+): MinimeStructuredAction[] | null {
+  try {
+    const parsed = JSON.parse(row.actions_json);
+    if (!Array.isArray(parsed)) {
+      return null;
+    }
+    const actions: MinimeStructuredAction[] = [];
+    for (const candidate of parsed) {
+      if (!isRecord(candidate)) {
+        return null;
+      }
+      const type = readStringParam(candidate.type);
+      const summary = readStringParam(candidate.summary);
+      const params = isRecord(candidate.params) ? candidate.params : null;
+      if (!type || !summary || !params) {
+        return null;
+      }
+      if (
+        type !== "task.create" &&
+        type !== "task.update" &&
+        type !== "task.start" &&
+        type !== "task.done" &&
+        type !== "memory.upsert" &&
+        type !== "event.log"
+      ) {
+        return null;
+      }
+      actions.push({
+        type: type as MinimeStructuredActionType,
+        summary: truncateText(summary, MAX_REASONING_ACTION_SUMMARY_LENGTH),
+        params,
+      });
+    }
+    return actions;
+  } catch {
+    return null;
+  }
 }
 
 async function runOpenClawBackend(
@@ -999,6 +1732,166 @@ export function createMinimeReasoningModule(
 ): MinimeReasoningModule {
   const now = deps.now;
   const backend: NonNullable<MinimeReasoningDeps["backend"]> = deps.backend ?? runOpenClawBackend;
+  const model = deps.model;
+
+  const approveActionProposal: MinimeReasoningModule["approveActionProposal"] = async (params) => {
+    const workspaceId = params.workspaceId.trim();
+    const proposalId = params.proposalId.trim();
+    if (!workspaceId || !proposalId) {
+      return { status: "not_found" };
+    }
+
+    const repositories = deps.db.getRepositories();
+    const workspace = repositories.core.workspaces.getById(workspaceId);
+    if (!workspace) {
+      return { status: "not_found" };
+    }
+
+    const proposal = repositories.reasoning.actionProposals.getById(workspaceId, proposalId);
+    if (!proposal) {
+      return { status: "not_found" };
+    }
+    if (proposal.status === "applied") {
+      return { status: "already_applied" };
+    }
+    if (proposal.status === "rejected") {
+      return { status: "already_rejected" };
+    }
+
+    const current = nowMs(now);
+    if (proposal.expires_at < current) {
+      repositories.reasoning.actionProposals.patchById(workspaceId, proposalId, {
+        status: "expired",
+        decided_at: current,
+      });
+      return { status: "expired" };
+    }
+
+    const actions = parseProposalActions(proposal);
+    if (!actions || actions.length === 0) {
+      repositories.reasoning.actionProposals.patchById(workspaceId, proposalId, {
+        status: "failed",
+        decided_at: current,
+      });
+      return { status: "failed", error: "Invalid proposal payload." };
+    }
+
+    repositories.reasoning.actionProposals.patchById(workspaceId, proposalId, {
+      status: "approved",
+      decided_at: current,
+    });
+    insertWorkspaceEvent({
+      dbModule: deps.db,
+      workspaceId,
+      type: "reasoning.actions_approved",
+      createdAt: current,
+      payload: {
+        proposalId,
+        runId: proposal.run_id,
+        actionCount: actions.length,
+      },
+    });
+
+    try {
+      const execution = applyStructuredActions({
+        dbModule: deps.db,
+        workspace,
+        actions,
+        eventCreatedAt: current,
+      });
+      repositories.reasoning.actionProposals.patchById(workspaceId, proposalId, {
+        status: "applied",
+        applied_at: current,
+      });
+      insertWorkspaceEvent({
+        dbModule: deps.db,
+        workspaceId,
+        type: "reasoning.actions_applied",
+        createdAt: current,
+        payload: {
+          proposalId,
+          runId: proposal.run_id,
+          appliedCount: execution.appliedCount,
+          rejectedCount: execution.rejectedCount,
+        },
+      });
+      if (execution.rejectedCount > 0) {
+        insertWorkspaceEvent({
+          dbModule: deps.db,
+          workspaceId,
+          type: "reasoning.actions_rejected",
+          createdAt: current,
+          payload: {
+            proposalId,
+            runId: proposal.run_id,
+            reasons: execution.rejectedReasons.slice(0, 6),
+            rejectedCount: execution.rejectedCount,
+          },
+        });
+      }
+      return { status: "applied", appliedActionCount: execution.appliedCount };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      repositories.reasoning.actionProposals.patchById(workspaceId, proposalId, {
+        status: "failed",
+        decided_at: current,
+      });
+      insertWorkspaceEvent({
+        dbModule: deps.db,
+        workspaceId,
+        type: "reasoning.actions_apply_failed",
+        createdAt: current,
+        payload: {
+          proposalId,
+          runId: proposal.run_id,
+          error: message,
+        },
+      });
+      return { status: "failed", error: message };
+    }
+  };
+
+  const rejectActionProposal: MinimeReasoningModule["rejectActionProposal"] = async (params) => {
+    const workspaceId = params.workspaceId.trim();
+    const proposalId = params.proposalId.trim();
+    if (!workspaceId || !proposalId) {
+      return { status: "not_found" };
+    }
+    const repositories = deps.db.getRepositories();
+    const proposal = repositories.reasoning.actionProposals.getById(workspaceId, proposalId);
+    if (!proposal) {
+      return { status: "not_found" };
+    }
+    if (proposal.status === "applied") {
+      return { status: "already_applied" };
+    }
+    if (proposal.status === "rejected") {
+      return { status: "already_rejected" };
+    }
+    const current = nowMs(now);
+    if (proposal.expires_at < current) {
+      repositories.reasoning.actionProposals.patchById(workspaceId, proposalId, {
+        status: "expired",
+        decided_at: current,
+      });
+      return { status: "expired" };
+    }
+    repositories.reasoning.actionProposals.patchById(workspaceId, proposalId, {
+      status: "rejected",
+      decided_at: current,
+    });
+    insertWorkspaceEvent({
+      dbModule: deps.db,
+      workspaceId,
+      type: "reasoning.actions_rejected_by_user",
+      createdAt: current,
+      payload: {
+        proposalId,
+        runId: proposal.run_id,
+      },
+    });
+    return { status: "rejected" };
+  };
 
   const runReasoning = async (request: MinimeReasoningRequest): Promise<MinimeReasoningResult> => {
     const workspaceId = request.workspaceId.trim();
@@ -1032,6 +1925,10 @@ export function createMinimeReasoningModule(
     let outputText = "";
     let promptTokens: number | null = null;
     let completionTokens: number | null = null;
+    let pendingActionProposalId: string | undefined;
+    let pendingActionCount = 0;
+    let appliedActionCount = 0;
+    let pendingMutatingActions: MinimeStructuredAction[] = [];
 
     try {
       const backendResult = await backend({
@@ -1051,6 +1948,219 @@ export function createMinimeReasoningModule(
         typeof backendResult.completionTokens === "number" ? backendResult.completionTokens : null;
       if (!outputText) {
         throw new Error("Backend returned empty reasoning text.");
+      }
+
+      let validation = model.parseAndValidateStructuredOutput(outputText);
+      if (!validation.ok) {
+        insertWorkspaceEvent({
+          dbModule: deps.db,
+          workspaceId,
+          type: "reasoning.schema_invalid",
+          createdAt: startedAt,
+          payload: {
+            mode,
+            errors: validation.errors.slice(0, 8),
+          },
+        });
+
+        const repairPrompt = buildSchemaRepairPrompt({
+          mode,
+          goal,
+          contextScope,
+          contextPack,
+          firstOutput: outputText,
+          errors: validation.errors,
+        });
+
+        const repairedResult = await backend({
+          workspaceId,
+          mode,
+          goal,
+          contextScope,
+          timeoutMs,
+          sessionKey,
+          prompt: repairPrompt,
+          contextPack,
+        });
+        const repairedText = repairedResult.text.trim();
+        if (!repairedText) {
+          throw new Error("Backend repair returned empty reasoning text.");
+        }
+        promptTokens =
+          typeof repairedResult.promptTokens === "number"
+            ? repairedResult.promptTokens
+            : promptTokens;
+        completionTokens =
+          typeof repairedResult.completionTokens === "number"
+            ? repairedResult.completionTokens
+            : completionTokens;
+
+        validation = model.parseAndValidateStructuredOutput(repairedText);
+        if (!validation.ok) {
+          insertWorkspaceEvent({
+            dbModule: deps.db,
+            workspaceId,
+            type: "reasoning.schema_repair_failed",
+            createdAt: startedAt,
+            payload: {
+              mode,
+              errors: validation.errors.slice(0, 8),
+            },
+          });
+          throw new Error(
+            `Structured output remained invalid after repair: ${validation.errors.slice(0, 2).join("; ")}`,
+          );
+        }
+        outputText = repairedText;
+        insertWorkspaceEvent({
+          dbModule: deps.db,
+          workspaceId,
+          type: "reasoning.schema_repaired",
+          createdAt: startedAt,
+          payload: {
+            mode,
+          },
+        });
+      }
+
+      const structuredOutput = model.parseAndValidateStructuredOutput(outputText);
+      if (!structuredOutput.ok) {
+        throw new Error(
+          `Structured output parsing failed: ${structuredOutput.errors[0] ?? "invalid payload"}`,
+        );
+      }
+
+      outputText = renderStructuredOutputText(structuredOutput.value);
+      const normalizedActions = normalizeStructuredResponseActions(structuredOutput.value.actions);
+      if (normalizedActions.rejectedReasons.length > 0) {
+        insertWorkspaceEvent({
+          dbModule: deps.db,
+          workspaceId,
+          type: "reasoning.actions_rejected",
+          createdAt: startedAt,
+          payload: {
+            mode,
+            reasons: normalizedActions.rejectedReasons.slice(0, 8),
+            rejectedCount: normalizedActions.rejectedReasons.length,
+          },
+        });
+      }
+
+      const safeActions = normalizedActions.accepted.filter(
+        (action) => !isMutatingActionType(action.type),
+      );
+      const mutatingActions = normalizedActions.accepted.filter((action) =>
+        isMutatingActionType(action.type),
+      );
+
+      if (mode === "interactive") {
+        if (safeActions.length > 0) {
+          try {
+            const execution = applyStructuredActions({
+              dbModule: deps.db,
+              workspace,
+              actions: safeActions,
+              eventCreatedAt: startedAt,
+            });
+            appliedActionCount += execution.appliedCount;
+            insertWorkspaceEvent({
+              dbModule: deps.db,
+              workspaceId,
+              type: "reasoning.actions_applied",
+              createdAt: startedAt,
+              payload: {
+                mode,
+                runId,
+                appliedCount: execution.appliedCount,
+                rejectedCount: execution.rejectedCount,
+              },
+            });
+            if (execution.rejectedCount > 0) {
+              insertWorkspaceEvent({
+                dbModule: deps.db,
+                workspaceId,
+                type: "reasoning.actions_rejected",
+                createdAt: startedAt,
+                payload: {
+                  mode,
+                  runId,
+                  reasons: execution.rejectedReasons.slice(0, 8),
+                  rejectedCount: execution.rejectedCount,
+                },
+              });
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            status = "degraded";
+            insertWorkspaceEvent({
+              dbModule: deps.db,
+              workspaceId,
+              type: "reasoning.actions_apply_failed",
+              createdAt: startedAt,
+              payload: {
+                mode,
+                runId,
+                error: message,
+              },
+            });
+          }
+        }
+
+        if (mutatingActions.length > 0) {
+          pendingActionCount = mutatingActions.length;
+          pendingActionProposalId = randomUUID();
+          pendingMutatingActions = [...mutatingActions];
+        }
+      } else if (normalizedActions.accepted.length > 0) {
+        try {
+          const execution = applyStructuredActions({
+            dbModule: deps.db,
+            workspace,
+            actions: normalizedActions.accepted,
+            eventCreatedAt: startedAt,
+          });
+          appliedActionCount += execution.appliedCount;
+          insertWorkspaceEvent({
+            dbModule: deps.db,
+            workspaceId,
+            type: "reasoning.actions_applied",
+            createdAt: startedAt,
+            payload: {
+              mode,
+              runId,
+              appliedCount: execution.appliedCount,
+              rejectedCount: execution.rejectedCount,
+            },
+          });
+          if (execution.rejectedCount > 0) {
+            insertWorkspaceEvent({
+              dbModule: deps.db,
+              workspaceId,
+              type: "reasoning.actions_rejected",
+              createdAt: startedAt,
+              payload: {
+                mode,
+                runId,
+                reasons: execution.rejectedReasons.slice(0, 8),
+                rejectedCount: execution.rejectedCount,
+              },
+            });
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          status = "degraded";
+          insertWorkspaceEvent({
+            dbModule: deps.db,
+            workspaceId,
+            type: "reasoning.actions_apply_failed",
+            createdAt: startedAt,
+            payload: {
+              mode,
+              runId,
+              error: message,
+            },
+          });
+        }
       }
     } catch (err) {
       fallbackUsed = true;
@@ -1088,6 +2198,42 @@ export function createMinimeReasoningModule(
       }
     }
 
+    if (runPersisted && pendingActionProposalId && pendingMutatingActions.length > 0) {
+      try {
+        repositories.reasoning.actionProposals.insert({
+          id: pendingActionProposalId,
+          workspace_id: workspaceId,
+          run_id: runId,
+          mode,
+          actions_json: JSON.stringify(pendingMutatingActions),
+          status: "pending",
+          created_at: startedAt,
+          expires_at: startedAt + REASONING_ACTION_PROPOSAL_TTL_MS,
+          decided_at: null,
+          applied_at: null,
+        });
+        insertWorkspaceEvent({
+          dbModule: deps.db,
+          workspaceId,
+          type: "reasoning.actions_proposed",
+          createdAt: startedAt,
+          payload: {
+            mode,
+            runId,
+            proposalId: pendingActionProposalId,
+            pendingCount: pendingActionCount,
+          },
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        ctx.logger.warn(
+          `[minime/reasoning] failed to persist action proposal ${pendingActionProposalId}: ${message}`,
+        );
+        pendingActionProposalId = undefined;
+        pendingActionCount = 0;
+      }
+    }
+
     if (runPersisted && outputText) {
       try {
         persistReasoningArtifacts({
@@ -1102,7 +2248,9 @@ export function createMinimeReasoningModule(
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        ctx.logger.warn(`[minime/reasoning] failed to persist reasoning artifacts ${runId}: ${message}`);
+        ctx.logger.warn(
+          `[minime/reasoning] failed to persist reasoning artifacts ${runId}: ${message}`,
+        );
       }
     }
 
@@ -1118,6 +2266,9 @@ export function createMinimeReasoningModule(
       latencyMs,
       backend: backendName,
       outputText,
+      pendingActionProposalId,
+      pendingActionCount,
+      appliedActionCount,
     };
   };
 
@@ -1149,5 +2300,7 @@ export function createMinimeReasoningModule(
         contextScope: "full_workspace",
       });
     },
+    approveActionProposal,
+    rejectActionProposal,
   };
 }

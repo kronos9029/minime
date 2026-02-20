@@ -73,12 +73,23 @@ describe("minime db module", () => {
       expect(timelineTable?.name).toBe("timeline_plans");
 
       const reasoningOutputTable = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'reasoning_outputs'")
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'reasoning_outputs'",
+        )
         .get() as { name: string } | undefined;
       expect(reasoningOutputTable?.name).toBe("reasoning_outputs");
 
+      const actionProposalTable = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'reasoning_action_proposals'",
+        )
+        .get() as { name: string } | undefined;
+      expect(actionProposalTable?.name).toBe("reasoning_action_proposals");
+
       const agentMemoryTable = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_memory_entries'")
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_memory_entries'",
+        )
         .get() as { name: string } | undefined;
       expect(agentMemoryTable).toBeUndefined();
 
@@ -232,11 +243,14 @@ describe("minime db module", () => {
         (version) =>
           version !== "0007_unified_memory_store" && version !== "0008_reasoning_outputs",
       );
+      const baselineWithoutPhase5 = baselineVersions.filter(
+        (version) => version !== "0009_reasoning_action_proposals",
+      );
       const insertVersion = db.prepare(
         "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?, ?)",
       );
-      let cursor = Date.now() - baselineVersions.length;
-      for (const version of baselineVersions) {
+      let cursor = Date.now() - baselineWithoutPhase5.length;
+      for (const version of baselineWithoutPhase5) {
         insertVersion.run(version, cursor);
         cursor += 1;
       }
@@ -248,14 +262,25 @@ describe("minime db module", () => {
       await module.init();
       const migratedDb = module.getDatabase();
       const agentMemoryTable = migratedDb
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_memory_entries'")
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_memory_entries'",
+        )
         .get() as { name: string } | undefined;
       expect(agentMemoryTable).toBeUndefined();
 
       const reasoningOutputsTable = migratedDb
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'reasoning_outputs'")
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'reasoning_outputs'",
+        )
         .get() as { name: string } | undefined;
       expect(reasoningOutputsTable?.name).toBe("reasoning_outputs");
+
+      const actionProposalsTable = migratedDb
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'reasoning_action_proposals'",
+        )
+        .get() as { name: string } | undefined;
+      expect(actionProposalsTable?.name).toBe("reasoning_action_proposals");
 
       const tableInfo = migratedDb.prepare("PRAGMA table_info(memories)").all() as Array<{
         name: string;

@@ -58,6 +58,10 @@ vi.mock("./inbound-meta.js", () => ({
   buildInboundUserContextPrefix: vi.fn().mockReturnValue(""),
 }));
 
+vi.mock("./minime-freetext-context.js", () => ({
+  buildMinimeFreetextContextSection: vi.fn().mockReturnValue(undefined),
+}));
+
 vi.mock("./queue.js", () => ({
   resolveQueueSettings: vi.fn().mockReturnValue({ mode: "followup" }),
 }));
@@ -80,6 +84,7 @@ vi.mock("./typing-mode.js", () => ({
 }));
 
 import { runReplyAgent } from "./agent-runner.js";
+import { buildMinimeFreetextContextSection } from "./minime-freetext-context.js";
 
 function baseParams(
   overrides: Partial<Parameters<typeof runPreparedReply>[0]> = {},
@@ -189,5 +194,45 @@ describe("runPreparedReply media-only handling", () => {
       text: "I didn't receive any text in your message. Please resend or add a caption.",
     });
     expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
+  });
+
+  it("injects Mini-Me DB context into extra system prompt for Telegram free-text", async () => {
+    vi.mocked(buildMinimeFreetextContextSection).mockReturnValue(
+      "## Mini-Me Workspace Context (DB)\n- workspaceId: ws-main",
+    );
+
+    const result = await runPreparedReply(
+      baseParams({
+        sessionCtx: {
+          Body: "hello",
+          BodyStripped: "hello",
+          Provider: "telegram",
+          ChatType: "direct",
+          SenderId: "1001",
+          From: "telegram:1001",
+          To: "telegram:1001",
+        },
+        command: {
+          isAuthorizedSender: true,
+          abortKey: "session-key",
+          ownerList: [],
+          senderIsOwner: false,
+          channel: "telegram",
+          senderId: "1001",
+          from: "telegram:1001",
+          to: "telegram:1001",
+        } as never,
+      }),
+    );
+    expect(result).toEqual({ text: "ok" });
+
+    const call = vi.mocked(runReplyAgent).mock.calls[0]?.[0];
+    expect(call?.followupRun.run.extraSystemPrompt).toContain("Mini-Me Workspace Context (DB)");
+    expect(vi.mocked(buildMinimeFreetextContextSection)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: "telegram",
+        senderId: "1001",
+      }),
+    );
   });
 });

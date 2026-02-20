@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { ReplyPayload } from "openclaw/plugin-sdk";
 import type { DatabaseSync } from "node:sqlite";
+import type { ReplyPayload } from "openclaw/plugin-sdk";
 import type { MinimeDbModule } from "../db/index.js";
 import type { MinimeTaskRow, MinimeWorkspaceRow } from "../db/types.js";
+import type { MinimeLearningModule } from "../learning/index.js";
 import type { MinimeReasoningModule } from "../reasoning/index.js";
 import type { MinimeModuleContext } from "../types.js";
 import { MINIME_DM_ONLY_REJECTION_TEXT, ensureMinimeDmOnly } from "./dm-guard.js";
@@ -13,6 +14,8 @@ const MAX_PREFIX_MATCHES = 5;
 const MAX_MEMORY_PREVIEW = 12;
 const MAX_MEMORY_TEXT_PREVIEW = 180;
 const LOCATION_TIMEOUT_MS = 8_000;
+const DECISION_OPTION_D_TTL_MS = 20 * 60 * 1000;
+const MAX_TELEGRAM_MESSAGE_ID = 2_147_483_647;
 
 type MinimeRegisteredCommand = Parameters<MinimeModuleContext["api"]["registerCommand"]>[0];
 type MinimeCommandContext = Parameters<MinimeRegisteredCommand["handler"]>[0];
@@ -34,6 +37,17 @@ type ParsedRememberArgs = {
 type ParsedMemoryLookupArgs = {
   query?: string;
   limit: number;
+};
+
+type ParsedDecisionArgs = {
+  taskPrefix: string;
+  choice: "A" | "B" | "C" | "D";
+  snapshotId?: string;
+};
+
+type ParsedQualityArgs = {
+  taskPrefix: string;
+  quality: "ok" | "redo" | "unknown";
 };
 
 type TaskPrefixResolution =
@@ -82,6 +96,22 @@ function parseInteger(value: string | undefined): number | null {
     return null;
   }
   return parsed;
+}
+
+function parseTelegramMessageId(value: string | undefined): number {
+  const parsed = parseInteger(value);
+  if (parsed !== null && parsed > 0) {
+    return parsed;
+  }
+  const normalized = (value ?? "").trim();
+  if (!normalized) {
+    return Math.floor(nowMs() / 1_000);
+  }
+  let hash = 0;
+  for (const char of normalized) {
+    hash = (hash * 31 + char.charCodeAt(0)) & 0x7fffffff;
+  }
+  return Math.max(1, Math.min(MAX_TELEGRAM_MESSAGE_ID, hash));
 }
 
 function parseTelegramRouteChatId(value: string | undefined): number | null {
@@ -296,6 +326,64 @@ function parseMemoryLookupArgs(rawArgs: string | undefined): ParsedMemoryLookupA
   return {
     ...(query ? { query } : {}),
     limit,
+  };
+}
+
+function parseDecisionArgs(rawArgs: string | undefined): ParsedDecisionArgs | null {
+  const tokens = (rawArgs ?? "").trim().split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) {
+    return null;
+  }
+  const taskPrefix = normalizeTaskPrefix(tokens[0] ?? "");
+  const choiceRaw = (tokens[1] ?? "").trim().toUpperCase();
+  const choice =
+    choiceRaw === "A" || choiceRaw === "B" || choiceRaw === "C" || choiceRaw === "D"
+      ? choiceRaw
+      : null;
+  if (!taskPrefix || !choice) {
+    return null;
+  }
+  const snapshotId = tokens[2]?.trim();
+  return snapshotId
+    ? {
+        taskPrefix,
+        choice,
+        snapshotId,
+      }
+    : {
+        taskPrefix,
+        choice,
+      };
+}
+
+function parseQualityArgs(rawArgs: string | undefined): ParsedQualityArgs | null {
+  const tokens = (rawArgs ?? "").trim().split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) {
+    return null;
+  }
+  const taskPrefix = normalizeTaskPrefix(tokens[0] ?? "");
+  const qualityRaw = (tokens[1] ?? "").trim().toLowerCase();
+  const quality =
+    qualityRaw === "ok" || qualityRaw === "redo" || qualityRaw === "unknown" ? qualityRaw : null;
+  if (!taskPrefix || !quality) {
+    return null;
+  }
+  return {
+    taskPrefix,
+    quality,
+  };
+}
+
+function buildDecisionOptionTexts(task: MinimeTaskRow): {
+  optionA: string;
+  optionB: string;
+  optionC: string;
+} {
+  const title = task.title.trim() || "this task";
+  return {
+    optionA: `Execute the plan exactly as suggested for "${title}".`,
+    optionB: `Start with the smallest high-value chunk of "${title}" to build momentum.`,
+    optionC: `Start with the highest-impact hard chunk of "${title}" first.`,
   };
 }
 
@@ -523,7 +611,19 @@ type MinimeCommandHandler = (params: {
 
 type MinimeCommandEngineDeps = {
   db: MinimeDbModule;
-  reasoning: Pick<MinimeReasoningModule, "runInteractiveReasoning">;
+  reasoning: Pick<
+    MinimeReasoningModule,
+    "runInteractiveReasoning" | "approveActionProposal" | "rejectActionProposal"
+  >;
+  learning: Pick<
+    MinimeLearningModule,
+    | "createDecisionSnapshot"
+    | "getDecisionSnapshot"
+    | "recordDecisionSelection"
+    | "createOptionDRequest"
+    | "captureOptionDSolution"
+    | "recordTaskOutcome"
+  >;
 };
 
 export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: MinimeCommandEngineDeps) {
@@ -578,7 +678,8 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
 
   const addCommand: MinimeRegisteredCommand = {
     name: "add",
-    description: "Create a task. Example: /add Finish report /due 2026-02-20 /p 1 /est 90 /tag work",
+    description:
+      "Create a task. Example: /add Finish report /due 2026-02-20 /p 1 /est 90 /tag work",
     acceptsArgs: true,
     handler: withGuards("add", ({ workspace, args }) => {
       const parsed = parseAddArgs(args);
@@ -670,15 +771,17 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
     name: "plan",
     description: "Generate a daily execution plan from reasoning orchestrator",
     acceptsArgs: false,
-    handler: withGuards("plan", async ({ workspace }) => {
+    handler: withGuards("plan", async ({ workspace, command }) => {
       const tasks = listOpenTasks(dbModule.getDatabase(), workspace.id).slice(0, 5);
       if (tasks.length === 0) {
         return { text: "No open tasks to plan." };
       }
       const goalLines = tasks.map((task, index) => {
-        const due = typeof task.due_at === "number" ? new Date(task.due_at).toISOString() : "unscheduled";
+        const due =
+          typeof task.due_at === "number" ? new Date(task.due_at).toISOString() : "unscheduled";
         const important = task.is_important === 1 ? "important" : "normal";
-        const estimate = typeof task.estimate_min === "number" ? `${task.estimate_min}m` : "unknown";
+        const estimate =
+          typeof task.estimate_min === "number" ? `${task.estimate_min}m` : "unknown";
         return `${index + 1}. [${taskPrefix(task.id)}] ${task.title} | p${task.priority ?? 3} | ${important} | due ${due} | est ${estimate}`;
       });
       const goal = [
@@ -694,16 +797,90 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
       const degradeSuffix = reasoning.degraded
         ? "\n\n[Reasoning degraded: deterministic fallback response.]"
         : "";
+      const pendingProposalSuffix = reasoning.pendingActionCount
+        ? `\n\nPending confirmation: ${reasoning.pendingActionCount} mutating action(s).`
+        : "";
+      const proposalButtons: Array<Array<{ text: string; callback_data: string }>> | undefined =
+        reasoning.pendingActionProposalId
+        ? [
+            [
+              {
+                text: "Confirm changes",
+                callback_data: `/minime_approve ${reasoning.pendingActionProposalId}`,
+              },
+              {
+                text: "Reject",
+                callback_data: `/minime_reject ${reasoning.pendingActionProposalId}`,
+              },
+            ],
+          ]
+        : undefined;
+      const decisionTask = tasks[0];
+      let decisionPromptSuffix = "";
+      let decisionButtons: Array<Array<{ text: string; callback_data: string }>> | undefined;
+      if (decisionTask) {
+        const optionTexts = buildDecisionOptionTexts(decisionTask);
+        const decisionSnapshot = deps.learning.createDecisionSnapshot({
+          workspaceId: workspace.id,
+          taskId: decisionTask.id,
+          telegramMessageId: parseTelegramMessageId(command.messageId),
+          context: {
+            runId: reasoning.runId,
+            mode: reasoning.mode,
+          },
+          optionA: {
+            text: optionTexts.optionA,
+            features: { strategy: "execute_as_is" },
+          },
+          optionB: {
+            text: optionTexts.optionB,
+            features: { strategy: "quick_win_first" },
+          },
+          optionC: {
+            text: optionTexts.optionC,
+            features: { strategy: "hardest_first" },
+          },
+        });
+        const taskIdPrefix = taskPrefix(decisionTask.id);
+        decisionButtons = [
+          [
+            {
+              text: "A",
+              callback_data: `/minime_decide ${taskIdPrefix} A ${decisionSnapshot.id}`,
+            },
+            {
+              text: "B",
+              callback_data: `/minime_decide ${taskIdPrefix} B ${decisionSnapshot.id}`,
+            },
+            {
+              text: "C",
+              callback_data: `/minime_decide ${taskIdPrefix} C ${decisionSnapshot.id}`,
+            },
+            {
+              text: "D",
+              callback_data: `/minime_decide ${taskIdPrefix} D ${decisionSnapshot.id}`,
+            },
+          ],
+        ];
+        decisionPromptSuffix = `\n\nChoose decision strategy for [${taskIdPrefix}] ${decisionTask.title}: A / B / C / D`;
+      }
+      const mergedButtons = [...(proposalButtons ?? []), ...(decisionButtons ?? [])];
       return {
-        text: `${reasoning.outputText}${degradeSuffix}`.trim(),
+        text: `${reasoning.outputText}${degradeSuffix}${pendingProposalSuffix}${decisionPromptSuffix}`.trim(),
+        channelData: mergedButtons.length > 0
+          ? {
+              telegram: {
+                buttons: mergedButtons,
+              },
+            }
+          : undefined,
       };
     }),
   };
 
   const rememberCommand: MinimeRegisteredCommand = {
     name: "remember",
-    description:
-      "Save memory to Mini-Me DB. Example: /remember Team standup at 09:30 /tag work",
+    description: "Save memory to Mini-Me DB. Example: /remember Team standup at 09:30 /tag work",
     acceptsArgs: true,
     handler: withGuards("remember", ({ workspace, args }) => {
       const parsed = parseRememberArgs(args);
@@ -734,8 +911,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
 
   const memoryCommand: MinimeRegisteredCommand = {
     name: "memory",
-    description:
-      "Read memories from Mini-Me DB. Example: /memory deep work /limit 5",
+    description: "Read memories from Mini-Me DB. Example: /memory deep work /limit 5",
     acceptsArgs: true,
     handler: withGuards("memory", ({ workspace, args }) => {
       const parsed = parseMemoryLookupArgs(args);
@@ -866,16 +1042,42 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
              WHERE workspace_id = ? AND task_id = ? AND segment_end IS NULL`,
           )
           .all(workspace.id, task.id) as Array<{ id: string }>;
-        const closeSegment = db.prepare("UPDATE task_time_segments SET segment_end = ? WHERE id = ?");
+        const closeSegment = db.prepare(
+          "UPDATE task_time_segments SET segment_end = ? WHERE id = ?",
+        );
         for (const segment of openSegments) {
           closeSegment.run(now, segment.id);
         }
       });
+      let outcomeScore: number | null = null;
+      try {
+        const outcome = deps.learning.recordTaskOutcome({
+          workspaceId: workspace.id,
+          taskId: task.id,
+          quality: "unknown",
+          completed: true,
+          recordedAt: now,
+        });
+        outcomeScore = outcome.outcome_score;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        ctx.logger.warn(`[minime] outcome capture failed for task ${task.id}: ${message}`);
+      }
+      const scoreSuffix = outcomeScore === null ? "" : ` | learning score ${outcomeScore.toFixed(2)}`;
       return {
-        text: `Completed [${taskPrefix(task.id)}] ${task.title} (${actualMin} min).`,
+        text: `Completed [${taskPrefix(task.id)}] ${task.title} (${actualMin} min)${scoreSuffix}.`,
         channelData: {
           telegram: {
-            buttons: [[{ text: "Today", callback_data: "/today" }]],
+            buttons: [
+              [
+                { text: "Quality OK", callback_data: `/minime_quality ${taskPrefix(task.id)} ok` },
+                {
+                  text: "Need Redo",
+                  callback_data: `/minime_quality ${taskPrefix(task.id)} redo`,
+                },
+              ],
+              [{ text: "Today", callback_data: "/today" }],
+            ],
           },
         },
       };
@@ -890,7 +1092,11 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
       const repositories = dbModule.getRepositories();
       const now = nowMs();
       const normalized = args.trim();
-      if (!normalized || normalized.toLowerCase() === "request" || normalized.toLowerCase() === "loc") {
+      if (
+        !normalized ||
+        normalized.toLowerCase() === "request" ||
+        normalized.toLowerCase() === "loc"
+      ) {
         pendingTimezoneByWorkspace.add(workspace.id);
         return {
           text: [
@@ -970,6 +1176,188 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
     }),
   };
 
+  const decideCommand: MinimeRegisteredCommand = {
+    name: "minime_decide",
+    description: "Internal Mini-Me command for A/B/C/D decision callbacks",
+    acceptsArgs: true,
+    handler: withGuards("minime_decide", ({ workspace, args }) => {
+      const parsed = parseDecisionArgs(args);
+      if (!parsed) {
+        return {
+          text: "Usage: /minime_decide <taskPrefix> <A|B|C|D> [snapshotId]",
+        };
+      }
+      const db = dbModule.getDatabase();
+      const resolution = resolveTaskPrefix(db, workspace.id, parsed.taskPrefix);
+      if (resolution.status !== "matched") {
+        return buildPrefixResolutionError(resolution);
+      }
+      const snapshot = deps.learning.getDecisionSnapshot({
+        workspaceId: workspace.id,
+        taskId: resolution.task.id,
+        snapshotId: parsed.snapshotId,
+      });
+      if (!snapshot) {
+        return { text: "Decision snapshot not found. Please run /plan again." };
+      }
+      if (parsed.choice === "D") {
+        const request = deps.learning.createOptionDRequest({
+          workspaceId: workspace.id,
+          taskId: resolution.task.id,
+          decisionSnapshotId: snapshot.id,
+          context: {
+            taskPrefix: taskPrefix(resolution.task.id),
+          },
+          createdAt: nowMs(),
+          expiresAt: nowMs() + DECISION_OPTION_D_TTL_MS,
+        });
+        const expiryText = new Date(request.expires_at).toLocaleTimeString(
+          "en-US",
+          workspace.timezone ? { timeZone: workspace.timezone } : undefined,
+        );
+        return {
+          text: `Send one message with your own solution for [${taskPrefix(resolution.task.id)}]. I will save it as option D (expires at ${expiryText}).`,
+        };
+      }
+
+      const optionText =
+        parsed.choice === "A"
+          ? snapshot.option_a_text_redacted
+          : parsed.choice === "B"
+            ? snapshot.option_b_text_redacted
+            : snapshot.option_c_text_redacted;
+      deps.learning.recordDecisionSelection({
+        workspaceId: workspace.id,
+        taskId: resolution.task.id,
+        decisionSnapshotId: snapshot.id,
+        source: parsed.choice,
+        solutionText: optionText,
+        context: {
+          selectedVia: "telegram_callback",
+        },
+        appliedNow: true,
+        selectionConfidence: 1,
+        selectedAt: nowMs(),
+      });
+      return {
+        text: `Selected option ${parsed.choice} for [${taskPrefix(resolution.task.id)}] ${resolution.task.title}.`,
+        channelData: {
+          telegram: {
+            buttons: [[{ text: "Start task", callback_data: `/start ${taskPrefix(resolution.task.id)}` }]],
+          },
+        },
+      };
+    }),
+  };
+
+  const qualityCommand: MinimeRegisteredCommand = {
+    name: "minime_quality",
+    description: "Internal Mini-Me command for quality callbacks after task completion",
+    acceptsArgs: true,
+    handler: withGuards("minime_quality", ({ workspace, args }) => {
+      const parsed = parseQualityArgs(args);
+      if (!parsed) {
+        return {
+          text: "Usage: /minime_quality <taskPrefix> <ok|redo|unknown>",
+        };
+      }
+      const db = dbModule.getDatabase();
+      const resolution = resolveTaskPrefix(db, workspace.id, parsed.taskPrefix);
+      if (resolution.status !== "matched") {
+        return buildPrefixResolutionError(resolution);
+      }
+      const task = dbModule.getRepositories().core.tasks.getById(workspace.id, resolution.task.id);
+      if (!task) {
+        return { text: "Task not found." };
+      }
+      if (task.status !== "done") {
+        return { text: "Quality can be recorded after task is done." };
+      }
+      const outcome = deps.learning.recordTaskOutcome({
+        workspaceId: workspace.id,
+        taskId: task.id,
+        quality: parsed.quality,
+        completed: true,
+        recordedAt: nowMs(),
+      });
+      return {
+        text: `Saved quality "${parsed.quality}" for [${taskPrefix(task.id)}] ${task.title} (score ${outcome.outcome_score.toFixed(2)}).`,
+      };
+    }),
+  };
+
+  const approveProposalCommand: MinimeRegisteredCommand = {
+    name: "minime_approve",
+    description: "Internal Mini-Me command for Telegram callback approval",
+    acceptsArgs: true,
+    handler: withGuards("minime_approve", async ({ workspace, args }) => {
+      const proposalId = args.trim();
+      if (!proposalId) {
+        return { text: "Missing proposal id." };
+      }
+      const result = await deps.reasoning.approveActionProposal({
+        workspaceId: workspace.id,
+        proposalId,
+      });
+      if (result.status === "not_found") {
+        return { text: "Proposal not found. Please run /plan again." };
+      }
+      if (result.status === "expired") {
+        return { text: "Proposal expired. Please run /plan again." };
+      }
+      if (result.status === "already_applied") {
+        return { text: "This proposal was already applied." };
+      }
+      if (result.status === "already_rejected") {
+        return { text: "This proposal was already rejected." };
+      }
+      if (result.status === "rejected") {
+        return { text: "This proposal was already rejected." };
+      }
+      if (result.status === "failed") {
+        return {
+          text: `Failed to apply proposal: ${result.error}`,
+        };
+      }
+      return {
+        text: `Applied ${result.appliedActionCount} action(s) from proposal.`,
+        channelData: { telegram: { removeKeyboard: true } },
+      };
+    }),
+  };
+
+  const rejectProposalCommand: MinimeRegisteredCommand = {
+    name: "minime_reject",
+    description: "Internal Mini-Me command for Telegram callback rejection",
+    acceptsArgs: true,
+    handler: withGuards("minime_reject", async ({ workspace, args }) => {
+      const proposalId = args.trim();
+      if (!proposalId) {
+        return { text: "Missing proposal id." };
+      }
+      const result = await deps.reasoning.rejectActionProposal({
+        workspaceId: workspace.id,
+        proposalId,
+      });
+      if (result.status === "not_found") {
+        return { text: "Proposal not found. Please run /plan again." };
+      }
+      if (result.status === "expired") {
+        return { text: "Proposal expired. Please run /plan again." };
+      }
+      if (result.status === "already_applied") {
+        return { text: "This proposal was already applied." };
+      }
+      if (result.status === "already_rejected") {
+        return { text: "This proposal was already rejected." };
+      }
+      return {
+        text: "Proposal rejected.",
+        channelData: { telegram: { removeKeyboard: true } },
+      };
+    }),
+  };
+
   const commands: MinimeRegisteredCommand[] = [
     addCommand,
     todayCommand,
@@ -981,10 +1369,20 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
     doneCommand,
     timezoneCommand,
     forgetmeCommand,
+    decideCommand,
+    qualityCommand,
+    approveProposalCommand,
+    rejectProposalCommand,
   ];
 
+  type MinimeMessageReceivedEvent = {
+    from?: string;
+    content?: string;
+    metadata?: Record<string, unknown>;
+  };
+
   const handleLocationMessage = async (
-    event: { metadata?: Record<string, unknown> },
+    event: MinimeMessageReceivedEvent,
     hookCtx: { channelId?: string; accountId?: string },
   ): Promise<void> => {
     if (hookCtx.channelId !== "telegram") {
@@ -1054,6 +1452,68 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
     );
   };
 
+  const handlePendingOptionDMessage = async (
+    event: MinimeMessageReceivedEvent,
+    hookCtx: { channelId?: string; accountId?: string },
+  ): Promise<void> => {
+    if (hookCtx.channelId !== "telegram") {
+      return;
+    }
+    const content = readString(event.content);
+    if (!content || content.startsWith("/")) {
+      return;
+    }
+    const metadata = event.metadata ?? {};
+    const senderId = parseInteger(readString(metadata.senderId) ?? undefined);
+    if (senderId === null) {
+      return;
+    }
+    const repositories = dbModule.getRepositories();
+    const workspace = repositories.core.workspaces.getByTelegramUserId(senderId);
+    if (!workspace || workspace.status === "disabled") {
+      return;
+    }
+    const dmGuard = ensureMinimeDmOnly({
+      channel: "telegram",
+      from: readString(event.from) ?? `telegram:${senderId}`,
+      to: readString(metadata.to) ?? `telegram:${workspace.telegram_chat_id}`,
+    });
+    if (!dmGuard.ok) {
+      return;
+    }
+    const idempotency = buildIdempotencyInfo({
+      workspaceId: workspace.id,
+      messageId: readString(metadata.messageId),
+    });
+    if (idempotency && repositories.core.idempotency.exists(workspace.id, idempotency.key)) {
+      return;
+    }
+    if (idempotency) {
+      repositories.core.idempotency.upsert({
+        key: idempotency.key,
+        workspace_id: workspace.id,
+        source: idempotency.source,
+        created_at: nowMs(),
+      });
+    }
+
+    const captured = deps.learning.captureOptionDSolution({
+      workspaceId: workspace.id,
+      text: content,
+      capturedAt: nowMs(),
+    });
+    if (captured.status !== "captured") {
+      return;
+    }
+    await ctx.runtime.channel.telegram.sendMessageTelegram(
+      `telegram:${workspace.telegram_chat_id}`,
+      `Saved option D solution [${taskPrefix(captured.solutionMemory.id)}].`,
+      {
+        accountId: hookCtx.accountId,
+      },
+    );
+  };
+
   return {
     registerHandlers() {
       for (const command of commands) {
@@ -1062,9 +1522,10 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
       ctx.api.on("message_received", async (event, hookCtx) => {
         try {
           await handleLocationMessage(event, hookCtx);
+          await handlePendingOptionDMessage(event, hookCtx);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          ctx.logger.warn(`[minime] location hook failed: ${message}`);
+          ctx.logger.warn(`[minime] message hook failed: ${message}`);
         }
       });
     },

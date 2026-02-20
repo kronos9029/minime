@@ -1,9 +1,10 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "openclaw/plugin-sdk";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMinimeDbModule } from "../db/index.js";
+import { createMinimeLearningModule } from "../learning/index.js";
 import type { MinimeModuleContext } from "../types.js";
 import { createMinimeTelegramModule, MINIME_STARTUP_GREETING_TEXT } from "./index.js";
 
@@ -58,6 +59,8 @@ async function createFixture() {
 
   const db = createMinimeDbModule(context);
   await db.init();
+  const learning = createMinimeLearningModule(context, { db });
+  await learning.init();
 
   const reasoning = {
     id: "reasoning",
@@ -74,6 +77,8 @@ async function createFixture() {
     runLearningBatchReasoning: async () => {
       throw new Error("not used");
     },
+    approveActionProposal: async () => ({ status: "not_found" as const }),
+    rejectActionProposal: async () => ({ status: "not_found" as const }),
   };
 
   cleanupTasks.push(async () => {
@@ -83,6 +88,7 @@ async function createFixture() {
 
   return {
     db,
+    learning,
     context,
     reasoning,
     sendMessageTelegram,
@@ -125,6 +131,7 @@ describe("minime telegram module startup greeting", () => {
     const telegram = createMinimeTelegramModule(fixture.context, {
       db: fixture.db,
       reasoning: fixture.reasoning,
+      learning: fixture.learning,
     });
     await telegram.init();
 

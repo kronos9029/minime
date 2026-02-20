@@ -50,12 +50,26 @@ export function createMinimeServicesModule(
     }
   };
 
+  const sweepExpiredActionProposals = async (): Promise<void> => {
+    try {
+      const deleted = deps.db.getRepositories().reasoning.actionProposals.deleteExpired(now());
+      if (deleted > 0) {
+        ctx.logger.info(`[minime/services] cleaned ${deleted} expired action proposals.`);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      ctx.logger.warn(`[minime/services] failed action proposal cleanup: ${message}`);
+    }
+  };
+
   const service: OpenClawPluginService = {
     id: "minime-loop",
     async start() {
       await sweepExpiredReasoningOutputs();
+      await sweepExpiredActionProposals();
       sweepTimer = setInterval(() => {
         void sweepExpiredReasoningOutputs();
+        void sweepExpiredActionProposals();
       }, sweepIntervalMs);
       sweepTimer.unref?.();
     },

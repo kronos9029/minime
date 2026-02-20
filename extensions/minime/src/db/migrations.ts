@@ -9,6 +9,7 @@ const MIGRATION_SEQUENCE = [
   "0006_agent_memory_entries",
   "0007_unified_memory_store",
   "0008_reasoning_outputs",
+  "0009_reasoning_action_proposals",
 ] as const;
 
 export type MinimeMigrationVersion = (typeof MIGRATION_SEQUENCE)[number];
@@ -378,6 +379,25 @@ CREATE INDEX IF NOT EXISTS idx_reasoning_outputs_workspace_mode_created
   ON reasoning_outputs (workspace_id, mode, created_at DESC);
 `;
 
+const MIGRATION_0009_REASONING_ACTION_PROPOSALS_SQL = `
+CREATE TABLE IF NOT EXISTS reasoning_action_proposals (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES reasoning_runs(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL CHECK (mode IN ('interactive', 'learning', 'learning-batch')),
+  actions_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'applied', 'expired', 'failed')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  applied_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_reasoning_action_proposals_workspace_status_created
+  ON reasoning_action_proposals (workspace_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reasoning_action_proposals_expires_at
+  ON reasoning_action_proposals (expires_at);
+`;
+
 function createAgentMemoryEntriesTable(db: DatabaseSync): void {
   db.exec(
     `CREATE TABLE IF NOT EXISTS ${AGENT_MEMORY_ENTRIES_TABLE} (
@@ -409,7 +429,9 @@ function migrateAgentMemoryEntriesToWorkspaceScope(db: DatabaseSync): void {
   db.exec(`ALTER TABLE ${AGENT_MEMORY_ENTRIES_TABLE} RENAME TO ${legacyTable}`);
   createAgentMemoryEntriesTable(db);
 
-  const legacyInfo = db.prepare(`PRAGMA table_info(${legacyTable})`).all() as AgentMemoryTableInfoRow[];
+  const legacyInfo = db
+    .prepare(`PRAGMA table_info(${legacyTable})`)
+    .all() as AgentMemoryTableInfoRow[];
   const hasWorkspaceColumn = legacyInfo.some((column) => column.name === "workspace_id");
   const workspaceSelect = hasWorkspaceColumn
     ? `COALESCE(NULLIF(TRIM(workspace_id), ''), '${DEFAULT_AGENT_MEMORY_WORKSPACE_ID}')`
@@ -458,6 +480,10 @@ const MINIME_MIGRATIONS: readonly MinimeMigration[] = [
   {
     version: "0008_reasoning_outputs",
     sql: MIGRATION_0008_REASONING_OUTPUTS_SQL,
+  },
+  {
+    version: "0009_reasoning_action_proposals",
+    sql: MIGRATION_0009_REASONING_ACTION_PROPOSALS_SQL,
   },
 ];
 

@@ -33,15 +33,17 @@ export async function bootstrapMinime(api: OpenClawPluginApi): Promise<MinimeMod
   runMinimeStartupChecks(ctx);
 
   const db = createMinimeDbModule(ctx);
-  const reasoning = createMinimeReasoningModule(ctx, { db });
+  const model = createMinimeModelModule(ctx);
+  const reasoning = createMinimeReasoningModule(ctx, { db, model });
+  const learning = createMinimeLearningModule(ctx, { db });
 
   const modules: MinimeModules = {
     db,
-    telegram: createMinimeTelegramModule(ctx, { db, reasoning }),
+    telegram: createMinimeTelegramModule(ctx, { db, reasoning, learning }),
     api: createMinimeApiModule(ctx),
-    model: createMinimeModelModule(ctx),
+    model,
     reasoning,
-    learning: createMinimeLearningModule(ctx),
+    learning,
     timeline: createMinimeTimelineModule(ctx),
     briefing: createMinimeBriefingModule(ctx),
     services: createMinimeServicesModule(ctx, { db }),

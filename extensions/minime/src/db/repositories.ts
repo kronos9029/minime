@@ -1,5 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type {
+  MinimeReasoningActionProposalRepository,
+  MinimeReasoningActionProposalRow,
   MinimeBriefingRunRow,
   MinimeBriefingSettingRow,
   MinimeCoreRepositories,
@@ -412,6 +414,47 @@ function createIdempotencyRepository(db: DatabaseSync): MinimeIdempotencyReposit
   };
 }
 
+function createReasoningActionProposalRepository(
+  db: DatabaseSync,
+): MinimeReasoningActionProposalRepository {
+  const base = createWorkspaceEntityRepository<MinimeReasoningActionProposalRow>(db, {
+    table: "reasoning_action_proposals",
+    columns: [
+      "id",
+      "workspace_id",
+      "run_id",
+      "mode",
+      "actions_json",
+      "status",
+      "created_at",
+      "expires_at",
+      "decided_at",
+      "applied_at",
+    ],
+    requiredInsertColumns: [
+      "id",
+      "workspace_id",
+      "run_id",
+      "mode",
+      "actions_json",
+      "status",
+      "created_at",
+      "expires_at",
+    ],
+    orderBy: "created_at DESC",
+  });
+
+  return {
+    ...base,
+    deleteExpired(nowEpochMs: number): number {
+      const result = db
+        .prepare("DELETE FROM reasoning_action_proposals WHERE expires_at < ?")
+        .run(nowEpochMs);
+      return toChanges(result);
+    },
+  };
+}
+
 export function createMinimeRepositories(db: DatabaseSync): MinimeRepositories {
   const core: MinimeCoreRepositories = {
     workspaces: createWorkspaceRepository(db),
@@ -690,6 +733,7 @@ export function createMinimeRepositories(db: DatabaseSync): MinimeRepositories {
       ],
       orderBy: "created_at DESC",
     }),
+    actionProposals: createReasoningActionProposalRepository(db),
   };
 
   const timeline: MinimeTimelineRepositories = {

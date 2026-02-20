@@ -202,6 +202,27 @@ export type MinimeReasoningOutputRow = {
   expires_at: number;
 };
 
+export type MinimeReasoningActionProposalStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "applied"
+  | "expired"
+  | "failed";
+
+export type MinimeReasoningActionProposalRow = {
+  id: string;
+  workspace_id: string;
+  run_id: string;
+  mode: "interactive" | "learning" | "learning-batch";
+  actions_json: string;
+  status: MinimeReasoningActionProposalStatus;
+  created_at: number;
+  expires_at: number;
+  decided_at?: number | null;
+  applied_at?: number | null;
+};
+
 export type MinimeWorkspaceSchedulePrefRow = {
   workspace_id: string;
   work_start_local?: string;
@@ -318,7 +339,13 @@ export type MinimeLearningRepositories = {
 export type MinimeReasoningRepositories = {
   runs: MinimeWorkspaceEntityRepository<MinimeReasoningRunRow>;
   outputs: MinimeWorkspaceEntityRepository<MinimeReasoningOutputRow>;
+  actionProposals: MinimeReasoningActionProposalRepository;
 };
+
+export type MinimeReasoningActionProposalRepository =
+  MinimeWorkspaceEntityRepository<MinimeReasoningActionProposalRow> & {
+    deleteExpired: (nowEpochMs: number) => number;
+  };
 
 export type MinimeTimelineRepositories = {
   schedulePrefs: MinimeWorkspaceSingletonRepository<MinimeWorkspaceSchedulePrefRow>;

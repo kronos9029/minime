@@ -7,9 +7,10 @@ Mini-Me will be delivered as one OpenClaw extension (`extensions/minime`) with:
 - Telegram DM assistant workflows
 - A/B/C/D decision planning and learning
 - Codex reasoning through OpenClaw backend
+- Free-text chat path can inject Mini-Me memory + personality context into Codex CLI
 - Daily timeline planning with concrete time blocks
 - SQLite as the only system of record
-- Daily briefing and nightly learning batch automation
+- Daily briefing and weekly end-of-week learning batch automation
 - Standalone management UI in `apps/minime-mvc`
 
 Primary data contract source:
@@ -20,8 +21,10 @@ Primary data contract source:
 - Extension: `extensions/minime`.
 - Storage: `STATE_DIR/minime/minime.sqlite`.
 - Reasoning path: OpenClaw backend calls Codex CLI (no direct plugin shell-out).
+- Free-text context source: workspace-scoped `memories` + `personality_profiles` from `minime.sqlite`.
 - Interactive context: minimal redacted context.
-- Nightly learning context: full workspace context.
+- Learning-batch context: full workspace context.
+- Learning-batch cadence: weekly end-of-week (default Sunday night, local timezone).
 - Timeout policy: adaptive up to 45 seconds.
 - Failure policy: graceful deterministic fallback, never block user response.
 - Scheduling: timeline-first planning with full-day blocks.
@@ -46,12 +49,13 @@ Primary data contract source:
   - `api`: management and health endpoints.
   - `db`: repositories and migration runner.
 - Automation:
-  - OpenClaw cron: daily briefing + nightly learning batch.
+  - OpenClaw cron: daily briefing + weekly learning batch.
   - Plugin service loop (30s): Pomodoro and delay checks.
 
 ## Public Interfaces
 ### Commands
-- `/add`, `/today`, `/week`, `/plan`, `/start`, `/done`, `/timezone`, `/forgetme`
+- `/add`, `/today`, `/week`, `/plan`, `/remember`, `/memory`, `/start`, `/done`, `/timezone`, `/forgetme`
+- Internal callback commands: `/minime-approve <proposalId>`, `/minime-reject <proposalId>`
 
 ### Decision and control callbacks
 - Decision: `v1|dec|t=<taskPrefix>|c=<A|B|C|D>`
@@ -99,11 +103,15 @@ Migration order:
 3. `0003_learning_core`
 4. `0004_reasoning_observability`
 5. `0005_timeline_planning`
+6. `0006_agent_memory_entries`
+7. `0007_unified_memory_store`
+8. `0008_reasoning_outputs`
+9. `0009_reasoning_action_proposals`
 
 Core table groups:
 - Core product: `workspaces`, `tasks`, `task_time_segments`, `timers`, `events`, `personality_profiles`, `memories`, `idempotency`, `pending_user_inputs`
 - Learning: `decision_snapshots`, `solution_memories`, `solution_outcomes`
-- Reasoning telemetry: `reasoning_runs`
+- Reasoning telemetry/artifacts: `reasoning_runs`, `reasoning_outputs`, `reasoning_action_proposals`
 - Timeline planning: `workspace_schedule_prefs`, `timeline_plans`, `timeline_blocks`, `timeline_replans`
 - Briefing: `briefing_settings`, `briefing_runs`
 
@@ -126,7 +134,7 @@ Core table groups:
 4. Enforce workspace scoping in all read/write methods.
 
 ### Phase 3: Command and callback engine
-1. Implement `/add`, `/today`, `/week`, `/plan`, `/start`, `/done`, `/timezone`, `/forgetme`.
+1. Implement `/add`, `/today`, `/week`, `/plan`, `/remember`, `/memory`, `/start`, `/done`, `/timezone`, `/forgetme`.
 2. Add UUID prefix resolver with 0/1/many disambiguation behavior.
 3. Add idempotency guard for Telegram updates and callback ids.
 4. Implement timezone acquisition via one-time location request flow.
@@ -146,8 +154,11 @@ Core table groups:
 ### Phase 5: Structured model action pipeline
 1. Define and validate model output schema with Ajv.
 2. Add one repair retry on schema validation failure.
-3. Execute accepted actions transactionally.
-4. Log reasoning telemetry to `reasoning_runs` and `events`.
+3. In `interactive` mode:
+   - auto-apply safe actions (`memory.upsert`, `event.log`)
+   - create pending proposal for mutating task actions with inline approve/reject buttons
+4. In `learning` and `learning-batch` modes, execute accepted actions transactionally.
+5. Log reasoning telemetry/events to `reasoning_runs` and `events`.
 
 ### Phase 6: A/B/C/D decision lifecycle
 1. Before each decision prompt, persist `decision_snapshots`.
@@ -161,6 +172,21 @@ Core table groups:
    - persist to `solution_memories` with `source='D'`
 5. Persist completion/quality outcomes to `solution_outcomes`.
 6. Update `personality_profiles` using outcome-weighted learning.
+
+### Phase 6.5: Free-text context bridge for `runReplyAgent`
+1. Resolve Mini-Me workspace from Telegram free-text session before command fallthrough calls `runReplyAgent`.
+2. Build compact DB context pack from:
+   - `memories` (recency + strength, redacted, token-limited)
+   - `personality_profiles` (current trait weights and behavioral hints)
+3. Inject this pack into Codex CLI run context (through OpenClaw reply pipeline) so free-text replies reason with Mini-Me long-term state.
+4. Add guardrails:
+   - strict workspace scoping
+   - truncation/token budget limits
+   - missing-profile fallback (memory-only)
+5. Add non-regression tests for:
+   - command path unchanged
+   - free-text path includes DB context
+   - no cross-workspace leakage
 
 ### Phase 7: Timeline-first daily planning
 1. Build timeline planning input:
@@ -178,11 +204,13 @@ Core table groups:
 3. Return new A/B/C options, user confirms selection.
 4. Supersede old plan, activate new plan, record `timeline_replans`.
 
-### Phase 9: Timers and briefing automation
+### Phase 9: Timers, briefing, and learning-batch automation
 1. Implement 30-second loop for Pomodoro and delay checks.
 2. Implement briefing cron reconciliation at `0 6 * * *` local timezone.
-3. Generate daily briefing using `minime_daily_context` + weather fallback.
-4. Persist run status and payloads in `briefing_runs`.
+3. Implement weekly learning-batch cron reconciliation (default Sunday night, local timezone).
+4. Trigger `learning-batch` reasoning run from scheduler using full workspace context.
+5. Generate daily briefing using `minime_daily_context` + weather fallback.
+6. Persist run status and payloads in `briefing_runs` and reasoning telemetry tables.
 
 ### Phase 10: HTTP API and security
 1. Implement `/plugin/minime/*` handlers.
