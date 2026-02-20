@@ -85,6 +85,10 @@ describe("minime db module", () => {
         )
         .get() as { name: string } | undefined;
       expect(actionProposalTable?.name).toBe("reasoning_action_proposals");
+      const actionProposalColumns = db
+        .prepare("PRAGMA table_info(reasoning_action_proposals)")
+        .all() as Array<{ name: string }>;
+      expect(actionProposalColumns.some((column) => column.name === "proposal_kind")).toBe(true);
 
       const agentMemoryTable = db
         .prepare(
@@ -244,7 +248,8 @@ describe("minime db module", () => {
           version !== "0007_unified_memory_store" && version !== "0008_reasoning_outputs",
       );
       const baselineWithoutPhase5 = baselineVersions.filter(
-        (version) => version !== "0009_reasoning_action_proposals",
+        (version) =>
+          version !== "0009_reasoning_action_proposals" && version !== "0010_proposal_kind",
       );
       const insertVersion = db.prepare(
         "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?, ?)",
@@ -281,6 +286,13 @@ describe("minime db module", () => {
         )
         .get() as { name: string } | undefined;
       expect(actionProposalsTable?.name).toBe("reasoning_action_proposals");
+      const actionProposalColumns = migratedDb
+        .prepare("PRAGMA table_info(reasoning_action_proposals)")
+        .all() as Array<{ name: string; notnull: number }>;
+      const proposalKindColumn = actionProposalColumns.find(
+        (column) => column.name === "proposal_kind",
+      );
+      expect(proposalKindColumn?.notnull).toBe(1);
 
       const tableInfo = migratedDb.prepare("PRAGMA table_info(memories)").all() as Array<{
         name: string;

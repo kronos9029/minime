@@ -1392,6 +1392,9 @@ function applyStructuredActions(params: {
 function parseProposalActions(
   row: MinimeReasoningActionProposalRow,
 ): MinimeStructuredAction[] | null {
+  if (row.proposal_kind !== "reasoning_actions_v1") {
+    return null;
+  }
   try {
     const parsed = JSON.parse(row.actions_json);
     if (!Array.isArray(parsed)) {
@@ -1751,6 +1754,9 @@ export function createMinimeReasoningModule(
     if (!proposal) {
       return { status: "not_found" };
     }
+    if (proposal.proposal_kind !== "reasoning_actions_v1") {
+      return { status: "not_found" };
+    }
     if (proposal.status === "applied") {
       return { status: "already_applied" };
     }
@@ -1860,6 +1866,9 @@ export function createMinimeReasoningModule(
     const repositories = deps.db.getRepositories();
     const proposal = repositories.reasoning.actionProposals.getById(workspaceId, proposalId);
     if (!proposal) {
+      return { status: "not_found" };
+    }
+    if (proposal.proposal_kind !== "reasoning_actions_v1") {
       return { status: "not_found" };
     }
     if (proposal.status === "applied") {
@@ -2205,6 +2214,7 @@ export function createMinimeReasoningModule(
           workspace_id: workspaceId,
           run_id: runId,
           mode,
+          proposal_kind: "reasoning_actions_v1",
           actions_json: JSON.stringify(pendingMutatingActions),
           status: "pending",
           created_at: startedAt,

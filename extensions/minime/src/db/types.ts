@@ -210,11 +210,14 @@ export type MinimeReasoningActionProposalStatus =
   | "expired"
   | "failed";
 
+export type MinimeReasoningActionProposalKind = "reasoning_actions_v1" | "timeline_reschedule_v1";
+
 export type MinimeReasoningActionProposalRow = {
   id: string;
   workspace_id: string;
   run_id: string;
   mode: "interactive" | "learning" | "learning-batch";
+  proposal_kind: MinimeReasoningActionProposalKind;
   actions_json: string;
   status: MinimeReasoningActionProposalStatus;
   created_at: number;

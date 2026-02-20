@@ -243,6 +243,103 @@ describe("minime phase 3 command engine", () => {
     expect(second).toEqual({});
   });
 
+  it("blocks mutating commands when workspace is disabled", async () => {
+    const fixture = await createFixture();
+    const add = fixture.commands.get("add");
+    const forgetme = fixture.commands.get("forgetme");
+    expect(add).toBeDefined();
+    expect(forgetme).toBeDefined();
+
+    await add!(
+      createCommandContext({
+        commandBody: "/add Existing task /p 2",
+        args: "Existing task /p 2",
+        messageId: "561",
+      }),
+    );
+    const repositories = fixture.db.getRepositories();
+    const workspace = repositories.core.workspaces.getByTelegramUserId(1001)!;
+    const taskCountBeforeDisable = repositories.core.tasks.listByWorkspace(workspace.id).length;
+
+    const disableReply = (await forgetme!(
+      createCommandContext({
+        commandBody: "/forgetme disable",
+        args: "disable",
+        messageId: "562",
+      }),
+    )) as { text?: string };
+    expect(disableReply.text).toContain("Mini-Me disabled");
+    expect(repositories.core.workspaces.getById(workspace.id)?.status).toBe("disabled");
+
+    const idempotencyAfterDisable = repositories.core.idempotency.listByWorkspace(workspace.id, {
+      limit: 50,
+    }).length;
+    const blockedReply = (await add!(
+      createCommandContext({
+        commandBody: "/add Should be blocked /p 1",
+        args: "Should be blocked /p 1",
+        messageId: "563",
+      }),
+    )) as { text?: string };
+    expect(blockedReply.text).toContain("Mini-Me is disabled");
+
+    const taskCountAfterBlocked = repositories.core.tasks.listByWorkspace(workspace.id).length;
+    expect(taskCountAfterBlocked).toBe(taskCountBeforeDisable);
+    const idempotencyAfterBlocked = repositories.core.idempotency.listByWorkspace(workspace.id, {
+      limit: 50,
+    }).length;
+    expect(idempotencyAfterBlocked).toBe(idempotencyAfterDisable);
+  });
+
+  it("allows /memory in disabled mode without writing last_used_at or idempotency", async () => {
+    const fixture = await createFixture();
+    const remember = fixture.commands.get("remember");
+    const memory = fixture.commands.get("memory");
+    const forgetme = fixture.commands.get("forgetme");
+    expect(remember).toBeDefined();
+    expect(memory).toBeDefined();
+    expect(forgetme).toBeDefined();
+
+    await remember!(
+      createCommandContext({
+        commandBody: "/remember Keep this stable /tag policy",
+        args: "Keep this stable /tag policy",
+        messageId: "571",
+      }),
+    );
+    const repositories = fixture.db.getRepositories();
+    const workspace = repositories.core.workspaces.getByTelegramUserId(1001)!;
+    const beforeMemory = repositories.core.memories.listByWorkspace(workspace.id, { limit: 10 })[0]!;
+    expect(beforeMemory.last_used_at).toBeNull();
+
+    await forgetme!(
+      createCommandContext({
+        commandBody: "/forgetme disable",
+        args: "disable",
+        messageId: "572",
+      }),
+    );
+
+    const idempotencyBeforeRead = repositories.core.idempotency.listByWorkspace(workspace.id, {
+      limit: 100,
+    }).length;
+    const memoryReply = (await memory!(
+      createCommandContext({
+        commandBody: "/memory stable /limit 5",
+        args: "stable /limit 5",
+        messageId: "573",
+      }),
+    )) as { text?: string };
+    expect(memoryReply.text).toContain("Memories from DB");
+
+    const afterMemory = repositories.core.memories.getById(workspace.id, beforeMemory.id)!;
+    expect(afterMemory.last_used_at).toBeNull();
+    const idempotencyAfterRead = repositories.core.idempotency.listByWorkspace(workspace.id, {
+      limit: 100,
+    }).length;
+    expect(idempotencyAfterRead).toBe(idempotencyBeforeRead);
+  });
+
   it("handles one-time timezone location flow from message_received hook", async () => {
     const fixture = await createFixture();
     const timezone = fixture.commands.get("timezone");
@@ -300,16 +397,146 @@ describe("minime phase 3 command engine", () => {
         messageId: "901",
       }),
     );
+    const workspace = fixture.db.getRepositories().core.workspaces.getByTelegramUserId(1001)!;
+    fixture.db.getRepositories().core.personalityProfiles.upsert({
+      workspace_id: workspace.id,
+      weights_json: JSON.stringify({ focus: 0.9, urgency: 0.3 }),
+      preferences_json: JSON.stringify({ break_style: "short_breaks" }),
+      style_profile_json: JSON.stringify({ planning_style: "structured" }),
+      updated_at: Date.now(),
+    });
     const reply = (await plan!(
       createCommandContext({
-        commandBody: "/plan",
-        args: "",
+        commandBody: "/plan I have meetings at 9 and 10",
+        args: "I have meetings at 9 and 10",
         messageId: "902",
       }),
     )) as { text?: string };
 
     expect(reply.text).toContain("Summary: test");
     expect(fixture.runInteractiveReasoning).toHaveBeenCalledTimes(1);
+    const firstCall = fixture.runInteractiveReasoning.mock.calls.at(0) as
+      | Array<{ goal?: string }>
+      | undefined;
+    const calledGoal = firstCall?.[0]?.goal;
+    expect(calledGoal).toContain("I have meetings at 9 and 10");
+    expect(calledGoal).toContain("Personality guidance:");
+  });
+
+  it("supports /plan free-text even when there are no pre-created tasks", async () => {
+    const fixture = await createFixture();
+    const plan = fixture.commands.get("plan");
+    expect(plan).toBeDefined();
+
+    const reply = (await plan!(
+      createCommandContext({
+        commandBody: "/plan I have two meetings and a lunch break",
+        args: "I have two meetings and a lunch break",
+        messageId: "903",
+      }),
+    )) as { text?: string };
+
+    expect(reply.text).toContain("Summary: test");
+    expect(fixture.runInteractiveReasoning).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses short-lived /plan reasoning cache for identical goal", async () => {
+    const fixture = await createFixture();
+    const add = fixture.commands.get("add");
+    const plan = fixture.commands.get("plan");
+    expect(add).toBeDefined();
+    expect(plan).toBeDefined();
+
+    await add!(
+      createCommandContext({
+        commandBody: "/add Prepare sprint notes /p 2",
+        args: "Prepare sprint notes /p 2",
+        messageId: "904",
+      }),
+    );
+
+    const first = (await plan!(
+      createCommandContext({
+        commandBody: "/plan Keep it practical",
+        args: "Keep it practical",
+        messageId: "905",
+      }),
+    )) as { text?: string };
+    expect(first.text).toContain("Summary: test");
+
+    const second = (await plan!(
+      createCommandContext({
+        commandBody: "/plan Keep it practical",
+        args: "Keep it practical",
+        messageId: "906",
+      }),
+    )) as { text?: string };
+    expect(second.text).toContain("Summary: test");
+
+    expect(fixture.runInteractiveReasoning).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists timeline blocks after /plan for action-turn prompts", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-20T09:00:00Z"));
+    const fixture = await createFixture();
+    const add = fixture.commands.get("add");
+    const plan = fixture.commands.get("plan");
+    const approvePlan = fixture.commands.get("minime_plan_approve");
+    expect(add).toBeDefined();
+    expect(plan).toBeDefined();
+    expect(approvePlan).toBeDefined();
+
+    await add!(
+      createCommandContext({
+        commandBody: "/add Prepare roadmap /est 60",
+        args: "Prepare roadmap /est 60",
+        messageId: "9091",
+      }),
+    );
+
+    const planReply = (await plan!(
+      createCommandContext({
+        commandBody: "/plan",
+        args: "",
+        messageId: "9092",
+      }),
+    )) as {
+      text?: string;
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+    expect(planReply.text).toContain("Plan options");
+
+    const workspace = fixture.db.getRepositories().core.workspaces.getByTelegramUserId(1001)!;
+    const callbackData = (planReply.channelData?.telegram?.buttons ?? []).flatMap((row) =>
+      row.map((button) => button.callback_data),
+    );
+    const applyOptionB = callbackData.find((value) => value.endsWith(" B"));
+    expect(applyOptionB).toBeTruthy();
+    expect(fixture.db.getRepositories().reasoning.actionProposals.listByWorkspace(workspace.id)).toHaveLength(
+      0,
+    );
+    await approvePlan!(
+      createCommandContext({
+        commandBody: applyOptionB!,
+        args: applyOptionB!.replace("/minime_plan_approve ", ""),
+        messageId: "9093",
+      }),
+    );
+    expect(fixture.db.getRepositories().reasoning.actionProposals.listByWorkspace(workspace.id)).toHaveLength(
+      0,
+    );
+
+    const plans = fixture.db.getRepositories().timeline.plans.listByWorkspace(workspace.id);
+    const activePlan = plans.find((row) => row.status === "active")!;
+    expect(activePlan).toBeTruthy();
+    expect(activePlan.selected_option).toBe("B");
+    const blocks = fixture.db
+      .getRepositories()
+      .timeline.blocks.listByWorkspace(workspace.id)
+      .filter((row) => row.timeline_plan_id === activePlan!.id);
+    expect(blocks.length).toBeGreaterThan(0);
+    vi.useRealTimers();
   });
 
   it("persists decision snapshot and renders A/B/C/D callbacks on /plan", async () => {
@@ -529,6 +756,333 @@ describe("minime phase 3 command engine", () => {
     );
   });
 
+  it("/add with active plan proposes reschedule and allows approval", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-20T10:00:00Z"));
+    const fixture = await createFixture();
+    const today = fixture.commands.get("today");
+    const add = fixture.commands.get("add");
+    const approvePlan = fixture.commands.get("minime_plan_approve");
+    expect(today).toBeDefined();
+    expect(add).toBeDefined();
+    expect(approvePlan).toBeDefined();
+
+    await today!(
+      createCommandContext({
+        commandBody: "/today",
+        args: "",
+        messageId: "9951",
+      }),
+    );
+    const workspace = fixture.db.getRepositories().core.workspaces.getByTelegramUserId(1001)!;
+    fixture.db.getRepositories().timeline.plans.insert({
+      id: "plan-existing",
+      workspace_id: workspace.id,
+      date_local: "2026-02-20",
+      timezone: "UTC",
+      source: "initial",
+      selected_option: null,
+      status: "active",
+      created_at: Date.now(),
+    });
+
+    const addReply = (await add!(
+      createCommandContext({
+        commandBody: "/add Buy groceries /est 45",
+        args: "Buy groceries /est 45",
+        messageId: "9952",
+      }),
+    )) as {
+      text?: string;
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+    expect(addReply.text).toContain("Proposed schedule update");
+    const callbackData = (addReply.channelData?.telegram?.buttons ?? []).flatMap((row) =>
+      row.map((button) => button.callback_data),
+    );
+    const approveCallback = callbackData.find((value) => value.startsWith("/minime_plan_approve "));
+    expect(approveCallback).toBeTruthy();
+    const proposalId = approveCallback!.replace("/minime_plan_approve ", "").trim();
+    expect(fixture.db.getRepositories().reasoning.actionProposals.listByWorkspace(workspace.id)).toHaveLength(
+      0,
+    );
+    const beforeApprovePlans = fixture.db.getRepositories().timeline.plans.listByWorkspace(workspace.id);
+    expect(beforeApprovePlans.filter((row) => row.status === "active")).toHaveLength(1);
+    expect(beforeApprovePlans.some((row) => row.id === "plan-existing" && row.status === "active")).toBe(
+      true,
+    );
+
+    const approveReply = (await approvePlan!(
+      createCommandContext({
+        commandBody: `/minime_plan_approve ${proposalId}`,
+        args: proposalId,
+        messageId: "9953",
+      }),
+    )) as { text?: string };
+    expect(approveReply.text).toContain("Applied schedule update");
+    expect(fixture.db.getRepositories().reasoning.actionProposals.listByWorkspace(workspace.id)).toHaveLength(
+      0,
+    );
+
+    const plans = fixture.db.getRepositories().timeline.plans.listByWorkspace(workspace.id);
+    expect(plans.filter((row) => row.status === "active")).toHaveLength(1);
+    expect(plans.some((row) => row.status === "superseded")).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it("does not apply stale pending proposal after another reschedule proposal was accepted", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-20T10:05:00Z"));
+    const fixture = await createFixture();
+    const today = fixture.commands.get("today");
+    const add = fixture.commands.get("add");
+    const approvePlan = fixture.commands.get("minime_plan_approve");
+    expect(today).toBeDefined();
+    expect(add).toBeDefined();
+    expect(approvePlan).toBeDefined();
+
+    await today!(
+      createCommandContext({
+        commandBody: "/today",
+        args: "",
+        messageId: "9981",
+      }),
+    );
+    const workspace = fixture.db.getRepositories().core.workspaces.getByTelegramUserId(1001)!;
+    fixture.db.getRepositories().timeline.plans.insert({
+      id: "plan-existing-stale",
+      workspace_id: workspace.id,
+      date_local: "2026-02-20",
+      timezone: "UTC",
+      source: "initial",
+      selected_option: null,
+      status: "active",
+      created_at: Date.now(),
+    });
+
+    const addReply1 = (await add!(
+      createCommandContext({
+        commandBody: "/add First urgent task /est 30",
+        args: "First urgent task /est 30",
+        messageId: "9982",
+      }),
+    )) as {
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+    const proposal1Callback = (addReply1.channelData?.telegram?.buttons ?? [])
+      .flatMap((row) => row.map((button) => button.callback_data))
+      .find((value) => value.startsWith("/minime_plan_approve "));
+    expect(proposal1Callback).toBeTruthy();
+    const proposal1Id = proposal1Callback!.replace("/minime_plan_approve ", "").trim();
+
+    const addReply2 = (await add!(
+      createCommandContext({
+        commandBody: "/add Second urgent task /est 30",
+        args: "Second urgent task /est 30",
+        messageId: "9983",
+      }),
+    )) as {
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+    const proposal2Callback = (addReply2.channelData?.telegram?.buttons ?? [])
+      .flatMap((row) => row.map((button) => button.callback_data))
+      .find((value) => value.startsWith("/minime_plan_approve "));
+    expect(proposal2Callback).toBeTruthy();
+    const proposal2Id = proposal2Callback!.replace("/minime_plan_approve ", "").trim();
+    expect(proposal2Id).not.toBe(proposal1Id);
+
+    await approvePlan!(
+      createCommandContext({
+        commandBody: `/minime_plan_approve ${proposal1Id}`,
+        args: proposal1Id,
+        messageId: "9984",
+      }),
+    );
+    const afterFirstApproveActive = fixture.db
+      .getRepositories()
+      .timeline.plans.listByWorkspace(workspace.id)
+      .find((row) => row.status === "active");
+    expect(afterFirstApproveActive).toBeTruthy();
+
+    const staleReply = (await approvePlan!(
+      createCommandContext({
+        commandBody: `/minime_plan_approve ${proposal2Id}`,
+        args: proposal2Id,
+        messageId: "9985",
+      }),
+    )) as { text?: string };
+    expect(staleReply.text).toContain("already rejected");
+
+    const afterSecondApproveActive = fixture.db
+      .getRepositories()
+      .timeline.plans.listByWorkspace(workspace.id)
+      .find((row) => row.status === "active");
+    expect(afterSecondApproveActive?.id).toBe(afterFirstApproveActive?.id);
+    vi.useRealTimers();
+  });
+
+  it("rejecting schedule proposal generates a new alternative proposal", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-20T10:10:00Z"));
+    const fixture = await createFixture();
+    const today = fixture.commands.get("today");
+    const add = fixture.commands.get("add");
+    const rejectPlan = fixture.commands.get("minime_plan_reject");
+    expect(today).toBeDefined();
+    expect(add).toBeDefined();
+    expect(rejectPlan).toBeDefined();
+
+    await today!(
+      createCommandContext({
+        commandBody: "/today",
+        args: "",
+        messageId: "9961",
+      }),
+    );
+    const workspace = fixture.db.getRepositories().core.workspaces.getByTelegramUserId(1001)!;
+    fixture.db.getRepositories().timeline.plans.insert({
+      id: "plan-existing-2",
+      workspace_id: workspace.id,
+      date_local: "2026-02-20",
+      timezone: "UTC",
+      source: "initial",
+      selected_option: null,
+      status: "active",
+      created_at: Date.now(),
+    });
+
+    const addReply = (await add!(
+      createCommandContext({
+        commandBody: "/add Urgent deck update /est 30",
+        args: "Urgent deck update /est 30",
+        messageId: "9962",
+      }),
+    )) as {
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+    const firstApprove = (addReply.channelData?.telegram?.buttons ?? [])
+      .flatMap((row) => row.map((button) => button.callback_data))
+      .find((value) => value.startsWith("/minime_plan_approve "));
+    expect(firstApprove).toBeTruthy();
+    const firstProposalId = firstApprove!.replace("/minime_plan_approve ", "").trim();
+
+    const rejectReply = (await rejectPlan!(
+      createCommandContext({
+        commandBody: `/minime_plan_reject ${firstProposalId}`,
+        args: firstProposalId,
+        messageId: "9963",
+      }),
+    )) as {
+      text?: string;
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+    expect(rejectReply.text).toContain("New schedule update (attempt 2)");
+    const secondApprove = (rejectReply.channelData?.telegram?.buttons ?? [])
+      .flatMap((row) => row.map((button) => button.callback_data))
+      .find((value) => value.startsWith("/minime_plan_approve "));
+    expect(secondApprove).toBeTruthy();
+    const secondProposalId = secondApprove!.replace("/minime_plan_approve ", "").trim();
+    expect(secondProposalId).not.toBe(firstProposalId);
+    const staleApproveReply = (await fixture.commands.get("minime_plan_approve")!(
+      createCommandContext({
+        commandBody: `/minime_plan_approve ${firstProposalId}`,
+        args: firstProposalId,
+        messageId: "9964",
+      }),
+    )) as { text?: string };
+    expect(staleApproveReply.text).toContain("already rejected");
+    vi.useRealTimers();
+  });
+
+  it("caps schedule proposal regeneration attempts to protect model workload", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-20T10:20:00Z"));
+    const fixture = await createFixture();
+    const today = fixture.commands.get("today");
+    const add = fixture.commands.get("add");
+    const rejectPlan = fixture.commands.get("minime_plan_reject");
+    expect(today).toBeDefined();
+    expect(add).toBeDefined();
+    expect(rejectPlan).toBeDefined();
+
+    await today!(
+      createCommandContext({
+        commandBody: "/today",
+        args: "",
+        messageId: "9971",
+      }),
+    );
+    const workspace = fixture.db.getRepositories().core.workspaces.getByTelegramUserId(1001)!;
+    fixture.db.getRepositories().timeline.plans.insert({
+      id: "plan-existing-3",
+      workspace_id: workspace.id,
+      date_local: "2026-02-20",
+      timezone: "UTC",
+      source: "initial",
+      selected_option: null,
+      status: "active",
+      created_at: Date.now(),
+    });
+
+    const addReply = (await add!(
+      createCommandContext({
+        commandBody: "/add Unexpected production issue /est 30",
+        args: "Unexpected production issue /est 30",
+        messageId: "9972",
+      }),
+    )) as {
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+    const firstApprove = (addReply.channelData?.telegram?.buttons ?? [])
+      .flatMap((row) => row.map((button) => button.callback_data))
+      .find((value) => value.startsWith("/minime_plan_approve "));
+    expect(firstApprove).toBeTruthy();
+    const firstProposalId = firstApprove!.replace("/minime_plan_approve ", "").trim();
+
+    const reject1 = (await rejectPlan!(
+      createCommandContext({
+        commandBody: `/minime_plan_reject ${firstProposalId}`,
+        args: firstProposalId,
+        messageId: "9973",
+      }),
+    )) as {
+      text?: string;
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+    const secondApprove = (reject1.channelData?.telegram?.buttons ?? [])
+      .flatMap((row) => row.map((button) => button.callback_data))
+      .find((value) => value.startsWith("/minime_plan_approve "));
+    expect(secondApprove).toBeTruthy();
+    const secondProposalId = secondApprove!.replace("/minime_plan_approve ", "").trim();
+
+    const reject2 = (await rejectPlan!(
+      createCommandContext({
+        commandBody: `/minime_plan_reject ${secondProposalId}`,
+        args: secondProposalId,
+        messageId: "9974",
+      }),
+    )) as {
+      text?: string;
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+    const thirdApprove = (reject2.channelData?.telegram?.buttons ?? [])
+      .flatMap((row) => row.map((button) => button.callback_data))
+      .find((value) => value.startsWith("/minime_plan_approve "));
+    expect(thirdApprove).toBeTruthy();
+    const thirdProposalId = thirdApprove!.replace("/minime_plan_approve ", "").trim();
+
+    const reject3 = (await rejectPlan!(
+      createCommandContext({
+        commandBody: `/minime_plan_reject ${thirdProposalId}`,
+        args: thirdProposalId,
+        messageId: "9975",
+      }),
+    )) as { text?: string };
+    expect(reject3.text).toContain("Reached 3 alternatives");
+    expect(fixture.runInteractiveReasoning).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
+  });
+
   it("routes internal proposal approval and rejection commands", async () => {
     const fixture = await createFixture();
     const approve = fixture.commands.get("minime_approve");
@@ -666,9 +1220,94 @@ describe("minime phase 3 command engine", () => {
     expect(outcomes.length).toBeGreaterThanOrEqual(2);
     expect(outcomes[0]?.quality).toBe("ok");
 
-    const profile = fixture.db.getRepositories().core.personalityProfiles.getByWorkspace(workspace.id);
+    const profile = fixture.db
+      .getRepositories()
+      .core.personalityProfiles.getByWorkspace(workspace.id);
     expect(profile).toBeTruthy();
     const weights = JSON.parse(profile?.weights_json ?? "{}") as Record<string, number>;
     expect((weights.outcomes_total ?? 0) >= 2).toBe(true);
+  });
+
+  it("auto-applies delay replan when /done is late against active timeline block", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-20T10:00:00Z"));
+    const fixture = await createFixture();
+    const add = fixture.commands.get("add");
+    const done = fixture.commands.get("done");
+    expect(add).toBeDefined();
+    expect(done).toBeDefined();
+
+    await add!(
+      createCommandContext({
+        commandBody: "/add Primary task /est 30",
+        args: "Primary task /est 30",
+        messageId: "991",
+      }),
+    );
+    await add!(
+      createCommandContext({
+        commandBody: "/add Remaining task /est 45",
+        args: "Remaining task /est 45",
+        messageId: "992",
+      }),
+    );
+
+    const repos = fixture.db.getRepositories();
+    const workspace = repos.core.workspaces.getByTelegramUserId(1001)!;
+    repos.core.workspaces.patchById(workspace.id, {
+      timezone: "UTC",
+      updated_at: Date.now(),
+    });
+    const tasks = repos.core.tasks.listByWorkspace(workspace.id);
+    const primary = tasks.find((row) => row.title === "Primary task")!;
+    const planId = "plan-late";
+    repos.timeline.plans.insert({
+      id: planId,
+      workspace_id: workspace.id,
+      date_local: "2026-02-20",
+      timezone: "UTC",
+      source: "initial",
+      selected_option: null,
+      status: "active",
+      created_at: Date.now(),
+    });
+    repos.timeline.blocks.insert({
+      id: "block-late",
+      timeline_plan_id: planId,
+      workspace_id: workspace.id,
+      task_id: primary.id,
+      title: "Primary task",
+      start_local: "09:00",
+      end_local: "09:30",
+      block_kind: "task",
+      state: "started",
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+
+    const reply = (await done!(
+      createCommandContext({
+        commandBody: `/done ${primary.id.slice(0, 8)}`,
+        args: primary.id.slice(0, 8),
+        messageId: "993",
+      }),
+    )) as {
+      text?: string;
+      channelData?: { telegram?: { buttons?: Array<Array<{ callback_data: string }>> } };
+    };
+
+    expect(reply.text).toContain("Auto-applied schedule update");
+    expect(fixture.runInteractiveReasoning).toHaveBeenCalledTimes(1);
+    const callbackData = (reply.channelData?.telegram?.buttons ?? []).flatMap((row) =>
+      row.map((button) => button.callback_data),
+    );
+    const plansAfterDone = repos.timeline.plans.listByWorkspace(workspace.id);
+    expect(plansAfterDone.filter((row) => row.status === "active")).toHaveLength(1);
+    expect(plansAfterDone.some((row) => row.id === planId && row.status === "superseded")).toBe(true);
+    expect(callbackData.some((value) => value.startsWith("/minime_plan_approve "))).toBe(false);
+    const replans = repos.timeline.replans.listByWorkspace(workspace.id, { limit: 10 });
+    expect(replans.some((row) => row.trigger === "delay")).toBe(true);
+    expect((replans.find((row) => row.trigger === "delay")?.delay_min ?? 0) > 0).toBe(true);
+    vi.useRealTimers();
   });
 });

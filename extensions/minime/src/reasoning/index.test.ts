@@ -385,6 +385,11 @@ describe("minime phase 4 reasoning orchestrator", () => {
 
     expect(run.pendingActionProposalId).toBeTruthy();
     expect(run.pendingActionCount).toBe(1);
+    const proposalBeforeApprove = repos.reasoning.actionProposals.getById(
+      "ws-mut",
+      run.pendingActionProposalId!,
+    );
+    expect(proposalBeforeApprove?.proposal_kind).toBe("reasoning_actions_v1");
     const taskBeforeApprove = repos.core.tasks.getById(
       "ws-mut",
       "task-mut-0000-0000-0000-000000000001",

@@ -1,63 +1,105 @@
-﻿# Agent Workflow Diagram (System Interaction Flow)
+# Agent Workflow Diagram (System Interaction Flow)
+
+## Core-first rules
+
+- Mini-Me khong tao transport rieng; Telegram inbound van di qua OpenClaw core.
+- Plugin command duoc xu ly truoc built-in command trong `handleCommands`.
+- Free-text van chay `runReplyAgent`; Mini-Me chi bridge context tu `minime.sqlite`.
+- Outbound Telegram luon di qua outbound adapter cua core.
+
+## Main flow
 
 ```mermaid
+%%{init: {"flowchart": {"htmlLabels": false}} }%%
 flowchart TD
-  User[Telegram User] --> TG[Telegram Bot API]
-  TG --> Monitor[Telegram Monitor]
-  Monitor --> Handlers[Bot Handlers]
-  Handlers --> Callback{Callback query?}
+  User[Telegram User] --> Telegram[Telegram Bot API]
+  Telegram --> Monitor[telegram monitor]
+  Monitor --> BotHandlers[bot handlers]
 
-  Callback -- Yes --> Ack[answerCallbackQuery first]
-  Ack --> Dispatch[dispatchReplyFromConfig]
-  Callback -- No --> Dispatch
+  BotHandlers --> Gate[allowlist and pairing gate]
+  Gate -->|message| Dispatch[dispatchReplyFromConfig]
 
-  Dispatch --> CmdCore[commands-core]
-  CmdCore --> PluginCmd{Plugin command matched first?}
+  BotHandlers -->|callback_query| Ack[answerCallbackQuery first]
+  Ack --> CallbackMsg[synthetic message from callback_data]
+  CallbackMsg --> Gate
 
-  PluginCmd -- Yes --> MiniCmd[Mini-Me Command Engine]
-  MiniCmd --> Guard[DM guard + auth + idempotency + workspace resolve]
-  Guard --> CommandType{Command type}
+  Dispatch --> CmdCore[handleCommands]
+  CmdCore --> PluginMatch{plugin command matched}
 
-  CommandType -- /add /today /week /start /done /remember /memory /timezone /forgetme --> Crud[DB read/write via repositories]
-  Crud --> Outbound[Outbound Telegram Adapter]
+  PluginMatch -->|yes| MiniMeCmd[Mini-Me command engine]
+  MiniMeCmd --> Guard[dm guard + workspace resolve + idempotency]
+  Guard --> CmdType{command type}
 
-  CommandType -- /plan --> Reasoning[Mini-Me Reasoning Orchestrator]
-  Reasoning --> BuildCtx[Build context pack from DB]
-  BuildCtx --> Backend1[OpenClaw backend agent call]
-  Backend1 --> Codex1[Codex CLI]
-  Codex1 --> Struct[Parse/validate/repair or deterministic fallback]
-  Struct --> Apply[Apply safe actions / create proposals]
-  Apply --> Persist[Persist reasoning_runs + reasoning_outputs + events + distilled memories]
-  Persist --> Outbound
+  CmdType -->|plan| PlanPath[runInteractiveReasoning]
+  PlanPath --> Reasoning[reasoning module]
+  Reasoning --> Model[model backend via Codex CLI]
+  Model --> Reasoning
+  Reasoning --> MiniMeDB[(minime.sqlite)]
+  PlanPath --> TimelinePersist[create in memory options and persist timeline on approve]
+  TimelinePersist --> Outbound[outbound telegram adapter]
 
-  CommandType -- Decision callbacks --> Learning[A/B/C/D Learning Flow]
-  Learning --> DS[decision_snapshots + pending_user_inputs]
-  DS --> SO[solution_memories + solution_outcomes]
-  SO --> PP[Update personality_profiles]
-  PP --> Outbound
+  CmdType -->|add| AddPath[insert task and maybe create in-memory schedule proposal]
+  AddPath --> MiniMeDB
+  AddPath --> Outbound
 
-  PluginCmd -- No --> FreeText[Free-text path]
-  FreeText --> Prep[runPreparedReply]
-  Prep --> Bridge[Phase 6.5 bridge: build Mini-Me DB context]
-  Bridge --> ContextData[memories + personality_profiles\nworkspace-scoped, redacted, token-limited]
-  ContextData --> ExtraPrompt[Append into extraSystemPrompt]
-  ExtraPrompt --> RunReply[runReplyAgent]
-  RunReply --> Backend2[OpenClaw backend agent call]
-  Backend2 --> Codex2[Codex CLI]
-  Codex2 --> Reply[Model reply payload]
-  Reply --> Outbound
+  CmdType -->|minime_plan_approve or minime_plan_reject| ProposalPath[apply or reject timeline proposal]
+  ProposalPath --> MiniMeCmd
+  ProposalPath --> MiniMeDB
+  ProposalPath --> Outbound
 
-  Outbound --> TG
-  TG --> User
+  CmdType -->|start done today week remember memory timezone forgetme decide quality| OtherCmds[task memory timezone learning actions]
+  OtherCmds --> MiniMeDB
+  OtherCmds --> Outbound
 
-  Services[Service loop + cron] --> Auto[Daily briefing + weekly learning-batch]
-  Auto --> Reasoning
+  PluginMatch -->|no| FreeText[core free text path]
+  FreeText --> Prep[getReplyFromConfig and runPreparedReply]
+  Prep --> Bridge[buildMinimeFreetextContextSection]
+  Bridge --> MiniMeDB
+  Prep --> RunReply[runReplyAgent]
+  RunReply --> ReplyResult[provider reply or error text]
+  ReplyResult --> Outbound
 
-  DB[(minime.sqlite)] --- Crud
-  DB --- BuildCtx
-  DB --- DS
-  DB --- SO
-  DB --- PP
-  DB --- Persist
-  DB --- ContextData
+  Outbound --> Telegram
+  Telegram --> User
+
+  Services[minime services loop every 30s and sweep every 6h] --> MiniMeDB
+  Services --> Outbound
+```
+
+## Service loop + late done auto replan
+
+```mermaid
+sequenceDiagram
+  participant Services
+  participant MiniMeDB
+  participant Outbound
+  participant Telegram
+  participant User
+  participant MiniMeCmd
+  participant Reasoning
+
+  loop every 30s
+    Services->>MiniMeDB: load active workspace and active plan for local date
+    MiniMeDB-->>Services: task blocks with state != done
+    alt start_local <= now < end_local
+      Services->>MiniMeDB: idempotency key timeline:start:workspace:plan:block
+      Services->>Outbound: send Start button
+    else now outside active block window
+      Services-->>Services: no prompt
+    end
+  end
+
+  Outbound->>Telegram: sendMessageTelegram
+  Telegram-->>User: show Start button
+  User->>Telegram: tap Done button from command flow or send /done
+  Telegram->>MiniMeCmd: command enters Mini-Me command path
+  MiniMeCmd->>MiniMeDB: task done + close segments + mark timeline block done
+  alt lateByMin >= replan_delay_threshold_min and open tasks remain
+    MiniMeCmd->>Reasoning: runInteractiveReasoning for replan draft
+    Reasoning->>MiniMeDB: persist run output events and memories
+    MiniMeCmd->>MiniMeDB: auto-apply new active plan + insert timeline_replans trigger delay
+    MiniMeCmd->>Outbound: reply completed + auto-applied schedule update
+  else no replan condition
+    MiniMeCmd->>Outbound: reply done result only
+  end
 ```

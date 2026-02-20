@@ -2,9 +2,24 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { ReplyPayload } from "openclaw/plugin-sdk";
 import type { MinimeDbModule } from "../db/index.js";
-import type { MinimeTaskRow, MinimeWorkspaceRow } from "../db/types.js";
+import type {
+  MinimePersonalityProfileRow,
+  MinimeTaskRow,
+  MinimeWorkspaceRow,
+} from "../db/types.js";
 import type { MinimeLearningModule } from "../learning/index.js";
 import type { MinimeReasoningModule } from "../reasoning/index.js";
+import {
+  applyTimelineDraftAsActivePlan as applyTimelineDraftAsActivePlanInTimeline,
+  buildTimelineDraftFromPlanText as buildTimelineDraftFromPlanTextInTimeline,
+  formatClockMinutes as formatClockMinutesInTimeline,
+  getLocalClock as getLocalClockInTimeline,
+  markTaskTimelineDone as markTaskTimelineDoneInTimeline,
+  markTaskTimelineStarted as markTaskTimelineStartedInTimeline,
+  parseClockMinutes as parseClockMinutesInTimeline,
+  resolveActivePlanForDate as resolveActivePlanForDateInTimeline,
+} from "../timeline/service.js";
+import type { MinimeTimelineDraft, MinimeTimelineDraftBlock } from "../timeline/service.js";
 import type { MinimeModuleContext } from "../types.js";
 import { MINIME_DM_ONLY_REJECTION_TEXT, ensureMinimeDmOnly } from "./dm-guard.js";
 
@@ -16,6 +31,18 @@ const MAX_MEMORY_TEXT_PREVIEW = 180;
 const LOCATION_TIMEOUT_MS = 8_000;
 const DECISION_OPTION_D_TTL_MS = 20 * 60 * 1000;
 const MAX_TELEGRAM_MESSAGE_ID = 2_147_483_647;
+const RESCHEDULE_PROPOSAL_TTL_MS = 15 * 60 * 1000;
+const TIMELINE_PROPOSAL_HISTORY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_TIMELINE_REPLAN_ATTEMPTS = 3;
+const DEFAULT_REPLAN_DELAY_THRESHOLD_MINUTES = 20;
+const PLAN_REASONING_CACHE_TTL_MS = 90 * 1000;
+const MAX_PERSONALITY_HINTS = 6;
+const MAX_PERSONALITY_VALUE_LENGTH = 180;
+const MIN_TIMELINE_BLOCK_MINUTES = 15;
+const DISABLED_READ_ONLY_COMMANDS = new Set<string>(["today", "week", "memory"]);
+const DISABLED_BYPASS_COMMANDS = new Set<string>(["forgetme"]);
+const DISABLED_COMMAND_BLOCK_TEXT =
+  "Mini-Me is disabled. Data-changing commands are blocked. Use /forgetme disable to re-enable or /forgetme delete to remove all data.";
 
 type MinimeRegisteredCommand = Parameters<MinimeModuleContext["api"]["registerCommand"]>[0];
 type MinimeCommandContext = Parameters<MinimeRegisteredCommand["handler"]>[0];
@@ -58,6 +85,82 @@ type TaskPrefixResolution =
       prefix: string;
       matches: Array<Pick<MinimeTaskRow, "id" | "title" | "status">>;
     };
+
+type TimelineRescheduleTrigger = "sudden_task" | "delay_replan";
+type TimelinePlanOptionLabel = "A" | "B" | "C";
+type TimelineProposalStatus = "pending" | "applied" | "rejected" | "expired" | "failed";
+
+type TimelineDraftOption = {
+  option: TimelinePlanOptionLabel;
+  title: string;
+  outputText: string;
+  source: "replan" | "fallback";
+  draft: MinimeTimelineDraft;
+};
+
+type PendingTimelineRescheduleProposal = {
+  id: string;
+  workspaceId: string;
+  basePlanId: string;
+  addedTaskId: string;
+  addedTaskTitle: string;
+  trigger: TimelineRescheduleTrigger;
+  lateByMin?: number;
+  outputText: string;
+  source: "replan" | "fallback";
+  draft: MinimeTimelineDraft;
+  draftOptions?: TimelineDraftOption[];
+  planGoal?: string;
+  attempt: number;
+  createdAt: number;
+  expiresAt: number;
+};
+
+type TimelineRescheduleProposalPayload = {
+  kind: "timeline_reschedule_v1";
+  basePlanId: string;
+  addedTaskId: string;
+  addedTaskTitle: string;
+  trigger: TimelineRescheduleTrigger;
+  lateByMin?: number;
+  source: "replan" | "fallback";
+  outputText: string;
+  draft: MinimeTimelineDraft;
+  attempt: number;
+};
+
+type TimelinePlanOptionsProposalPayload = {
+  kind: "timeline_plan_options_v1";
+  basePlanId: string;
+  goal: string;
+  timezone: string;
+  options: TimelineDraftOption[];
+  attempt: number;
+};
+
+type TimelineProposalPayload = TimelineRescheduleProposalPayload | TimelinePlanOptionsProposalPayload;
+
+type TimelineProposalRecord = {
+  id: string;
+  workspaceId: string;
+  runId: string;
+  payload: TimelineProposalPayload;
+  status: TimelineProposalStatus;
+  createdAt: number;
+  expiresAt: number;
+  decidedAt: number | null;
+  appliedAt: number | null;
+};
+
+type InteractiveReasoningResult = Awaited<
+  ReturnType<MinimeReasoningModule["runInteractiveReasoning"]>
+>;
+
+type PlanReasoningCacheEntry = {
+  goal: string;
+  result: InteractiveReasoningResult;
+  cachedAt: number;
+};
 
 function nowMs(): number {
   return Date.now();
@@ -394,6 +497,92 @@ function truncateText(value: string, maxLength: number): string {
   return `${value.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
 }
 
+function safeParseJsonObject(value: string | null | undefined): Record<string, unknown> | null {
+  const normalized = (value ?? "").trim();
+  if (!normalized) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(normalized);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function stringifyPersonalityValue(value: unknown): string | null {
+  if (typeof value === "string") {
+    return truncateText(value.replace(/\s+/g, " ").trim(), MAX_PERSONALITY_VALUE_LENGTH);
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value.toFixed(2);
+  }
+  if (typeof value === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (Array.isArray(value)) {
+    const compact = value
+      .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+      .filter(Boolean)
+      .join(", ");
+    return compact ? truncateText(compact, MAX_PERSONALITY_VALUE_LENGTH) : null;
+  }
+  if (value && typeof value === "object") {
+    const compact = JSON.stringify(value);
+    return compact ? truncateText(compact, MAX_PERSONALITY_VALUE_LENGTH) : null;
+  }
+  return null;
+}
+
+function buildPersonalityHintLines(profile: MinimePersonalityProfileRow | null): string[] {
+  if (!profile) {
+    return [];
+  }
+  const hints: string[] = [];
+
+  const weights = safeParseJsonObject(profile.weights_json);
+  if (weights) {
+    const topWeights = Object.entries(weights)
+      .filter(([, value]) => typeof value === "number" && Number.isFinite(value))
+      .sort((a, b) => (b[1] as number) - (a[1] as number))
+      .slice(0, MAX_PERSONALITY_HINTS);
+    for (const [key, value] of topWeights) {
+      hints.push(`weight:${key}=${(value as number).toFixed(2)}`);
+    }
+  }
+
+  const preferences = safeParseJsonObject(profile.preferences_json);
+  if (preferences) {
+    for (const [key, value] of Object.entries(preferences)) {
+      const rendered = stringifyPersonalityValue(value);
+      if (rendered) {
+        hints.push(`pref:${key}=${rendered}`);
+      }
+      if (hints.length >= MAX_PERSONALITY_HINTS * 2) {
+        break;
+      }
+    }
+  }
+
+  const styleProfile = safeParseJsonObject(profile.style_profile_json);
+  if (styleProfile) {
+    for (const [key, value] of Object.entries(styleProfile)) {
+      const rendered = stringifyPersonalityValue(value);
+      if (rendered) {
+        hints.push(`style:${key}=${rendered}`);
+      }
+      if (hints.length >= MAX_PERSONALITY_HINTS * 3) {
+        break;
+      }
+    }
+  }
+
+  return hints.slice(0, MAX_PERSONALITY_HINTS * 3);
+}
+
 function formatMemoryLine(params: {
   id: string;
   path: string;
@@ -561,6 +750,69 @@ function listOpenTasks(db: DatabaseSync, workspaceId: string): MinimeTaskRow[] {
     .all(workspaceId, MAX_TASKS_PREVIEW) as MinimeTaskRow[];
 }
 
+function buildTaskGoalLines(tasks: MinimeTaskRow[]): string[] {
+  return tasks.map((task, index) => {
+    const due =
+      typeof task.due_at === "number" ? new Date(task.due_at).toISOString() : "unscheduled";
+    const important = task.is_important === 1 ? "important" : "normal";
+    const estimate = typeof task.estimate_min === "number" ? `${task.estimate_min}m` : "unknown";
+    return `${index + 1}. [${taskPrefix(task.id)}] ${task.title} | p${task.priority ?? 3} | ${important} | due ${due} | est ${estimate}`;
+  });
+}
+
+function buildPersonalityGoalSection(profile: MinimePersonalityProfileRow | null): string[] {
+  const hints = buildPersonalityHintLines(profile);
+  if (hints.length === 0) {
+    return [];
+  }
+  return ["Personality guidance:", ...hints.map((hint) => `- ${hint}`)];
+}
+
+function toTimelineReschedulePayload(
+  proposal: PendingTimelineRescheduleProposal,
+): TimelineRescheduleProposalPayload {
+  return {
+    kind: "timeline_reschedule_v1",
+    basePlanId: proposal.basePlanId,
+    addedTaskId: proposal.addedTaskId,
+    addedTaskTitle: proposal.addedTaskTitle,
+    trigger: proposal.trigger,
+    ...(typeof proposal.lateByMin === "number" ? { lateByMin: proposal.lateByMin } : {}),
+    source: proposal.source,
+    outputText: proposal.outputText,
+    draft: proposal.draft,
+    attempt: proposal.attempt,
+  };
+}
+
+function toTimelinePlanOptionsPayload(params: {
+  basePlanId: string;
+  goal: string;
+  timezone: string;
+  options: TimelineDraftOption[];
+  attempt: number;
+}): TimelinePlanOptionsProposalPayload {
+  return {
+    kind: "timeline_plan_options_v1",
+    basePlanId: params.basePlanId,
+    goal: params.goal,
+    timezone: params.timezone,
+    options: params.options,
+    attempt: params.attempt,
+  };
+}
+
+function normalizeTimelineOptionLabel(value: unknown): TimelinePlanOptionLabel | null {
+  if (value === "A" || value === "B" || value === "C") {
+    return value;
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toUpperCase();
+    return normalized === "A" || normalized === "B" || normalized === "C" ? normalized : null;
+  }
+  return null;
+}
+
 function ensureWorkspace(
   dbModule: MinimeDbModule,
   command: MinimeCommandContext,
@@ -629,6 +881,487 @@ type MinimeCommandEngineDeps = {
 export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: MinimeCommandEngineDeps) {
   const dbModule = deps.db;
   const pendingTimezoneByWorkspace = new Set<string>();
+  const planReasoningCacheByWorkspace = new Map<string, PlanReasoningCacheEntry>();
+  const timelineProposalStoreByWorkspace = new Map<string, Map<string, TimelineProposalRecord>>();
+
+  const getTimelineProposalStore = (workspaceId: string): Map<string, TimelineProposalRecord> => {
+    let store = timelineProposalStoreByWorkspace.get(workspaceId);
+    if (!store) {
+      store = new Map<string, TimelineProposalRecord>();
+      timelineProposalStoreByWorkspace.set(workspaceId, store);
+    }
+    return store;
+  };
+
+  const sweepTimelineProposalStore = (workspaceId: string, current: number): void => {
+    const store = timelineProposalStoreByWorkspace.get(workspaceId);
+    if (!store) {
+      return;
+    }
+    for (const [id, row] of store.entries()) {
+      if (row.status === "pending" && row.expiresAt <= current) {
+        store.set(id, {
+          ...row,
+          status: "expired",
+          decidedAt: current,
+        });
+        continue;
+      }
+      const decidedAt = row.decidedAt ?? row.appliedAt;
+      if (decidedAt !== null && current - decidedAt > TIMELINE_PROPOSAL_HISTORY_TTL_MS) {
+        store.delete(id);
+      }
+    }
+    if (store.size === 0) {
+      timelineProposalStoreByWorkspace.delete(workspaceId);
+    }
+  };
+
+  const upsertTimelineProposal = (record: TimelineProposalRecord): void => {
+    const store = getTimelineProposalStore(record.workspaceId);
+    store.set(record.id, record);
+  };
+
+  const getTimelineProposal = (
+    workspaceId: string,
+    proposalId: string,
+    current: number,
+  ): TimelineProposalRecord | null => {
+    sweepTimelineProposalStore(workspaceId, current);
+    const store = timelineProposalStoreByWorkspace.get(workspaceId);
+    if (!store) {
+      return null;
+    }
+    return store.get(proposalId) ?? null;
+  };
+
+  const patchTimelineProposalStatus = (
+    workspaceId: string,
+    proposalId: string,
+    patch: {
+      status?: TimelineProposalStatus;
+      decidedAt?: number | null;
+      appliedAt?: number | null;
+    },
+  ): TimelineProposalRecord | null => {
+    const store = timelineProposalStoreByWorkspace.get(workspaceId);
+    if (!store) {
+      return null;
+    }
+    const row = store.get(proposalId);
+    if (!row) {
+      return null;
+    }
+    const next: TimelineProposalRecord = {
+      ...row,
+      ...(patch.status ? { status: patch.status } : {}),
+      ...(patch.decidedAt !== undefined ? { decidedAt: patch.decidedAt } : {}),
+      ...(patch.appliedAt !== undefined ? { appliedAt: patch.appliedAt } : {}),
+    };
+    store.set(proposalId, next);
+    return next;
+  };
+
+  const listPendingTimelineProposals = (
+    workspaceId: string,
+    current: number,
+  ): TimelineProposalRecord[] => {
+    sweepTimelineProposalStore(workspaceId, current);
+    const store = timelineProposalStoreByWorkspace.get(workspaceId);
+    if (!store) {
+      return [];
+    }
+    return [...store.values()].filter((row) => row.status === "pending" && row.expiresAt > current);
+  };
+
+  const getPlanReasoningFromCache = (
+    workspaceId: string,
+    goal: string,
+    current: number,
+  ): InteractiveReasoningResult | null => {
+    const cached = planReasoningCacheByWorkspace.get(workspaceId);
+    if (!cached) {
+      return null;
+    }
+    if (cached.goal !== goal) {
+      return null;
+    }
+    if (current - cached.cachedAt > PLAN_REASONING_CACHE_TTL_MS) {
+      planReasoningCacheByWorkspace.delete(workspaceId);
+      return null;
+    }
+    return cached.result;
+  };
+
+  const setPlanReasoningCache = (
+    workspaceId: string,
+    goal: string,
+    result: InteractiveReasoningResult,
+    current: number,
+  ): void => {
+    planReasoningCacheByWorkspace.set(workspaceId, {
+      goal,
+      result,
+      cachedAt: current,
+    });
+  };
+
+  const invalidatePlanReasoningCache = (workspaceId: string): void => {
+    planReasoningCacheByWorkspace.delete(workspaceId);
+  };
+
+  const buildTimelineProposalButtons = (
+    proposalId: string,
+    options?: { includeToday?: boolean; optionLabels?: TimelinePlanOptionLabel[] },
+  ): Array<Array<{ text: string; callback_data: string }>> => {
+    const optionLabels = (options?.optionLabels ?? [])
+      .map((label) => normalizeTimelineOptionLabel(label))
+      .filter((label): label is TimelinePlanOptionLabel => Boolean(label));
+    const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+    if (optionLabels.length > 0) {
+      rows.push(
+        optionLabels.map((label) => ({
+          text: `Apply ${label}`,
+          callback_data: `/minime_plan_approve ${proposalId} ${label}`,
+        })),
+      );
+      rows.push([{ text: "Reject and replan", callback_data: `/minime_plan_reject ${proposalId}` }]);
+    } else {
+      rows.push([
+        { text: "Approve schedule", callback_data: `/minime_plan_approve ${proposalId}` },
+        { text: "Reject and replan", callback_data: `/minime_plan_reject ${proposalId}` },
+      ]);
+    }
+    if (options?.includeToday ?? true) {
+      rows.push([{ text: "Today", callback_data: "/today" }]);
+    }
+    return rows;
+  };
+
+  const rejectPendingTimelineProposalsByBasePlan = (params: {
+    workspaceId: string;
+    basePlanId: string | null;
+    keepProposalId: string;
+    decidedAt: number;
+  }): void => {
+    const basePlanId = params.basePlanId?.trim() ?? "";
+    if (!basePlanId) {
+      return;
+    }
+    const pendingRows = listPendingTimelineProposals(params.workspaceId, params.decidedAt).filter(
+      (row) => row.id !== params.keepProposalId,
+    );
+    for (const row of pendingRows) {
+      if (row.payload.basePlanId !== basePlanId) {
+        continue;
+      }
+      patchTimelineProposalStatus(params.workspaceId, row.id, {
+        status: "rejected",
+        decidedAt: params.decidedAt,
+      });
+    }
+  };
+
+  const renderTimelineDraftAsOptionText = (params: {
+    option: TimelinePlanOptionLabel;
+    title: string;
+    draft: MinimeTimelineDraft;
+  }): string => {
+    const actionLines = params.draft.blocks.map(
+      (block) => `- ${block.startLocal}-${block.endLocal} ${block.title}`,
+    );
+    return [
+      `Summary: Option ${params.option} - ${params.title}.`,
+      "Actions:",
+      ...(actionLines.length > 0 ? actionLines : ["- No actions available."]),
+      "Notes:",
+      `- Generated for ${params.draft.dateLocal} (${params.draft.timezone}).`,
+    ].join("\n");
+  };
+
+  const reshapeTimelineDraft = (
+    baseDraft: MinimeTimelineDraft,
+    params: { durationScale: number; gapMin: number },
+  ): MinimeTimelineDraft => {
+    if (baseDraft.blocks.length === 0) {
+      return baseDraft;
+    }
+    const firstStart =
+      parseClockMinutesInTimeline(baseDraft.blocks[0]?.startLocal) ??
+      parseClockMinutesInTimeline("09:00") ??
+      9 * 60;
+    let cursor = firstStart;
+    const blocks: MinimeTimelineDraftBlock[] = baseDraft.blocks.map((block, index) => {
+      const startRaw = parseClockMinutesInTimeline(block.startLocal);
+      const endRaw = parseClockMinutesInTimeline(block.endLocal);
+      const rawDuration =
+        startRaw !== null && endRaw !== null && endRaw > startRaw
+          ? endRaw - startRaw
+          : MIN_TIMELINE_BLOCK_MINUTES;
+      const scaledDuration = Math.max(
+        MIN_TIMELINE_BLOCK_MINUTES,
+        Math.round(rawDuration * params.durationScale),
+      );
+      const startMin = index === 0 ? firstStart : cursor + params.gapMin;
+      const safeStart = Math.max(0, Math.min(23 * 60 + 44, startMin));
+      const safeEnd = Math.max(
+        safeStart + MIN_TIMELINE_BLOCK_MINUTES,
+        Math.min(23 * 60 + 59, safeStart + scaledDuration),
+      );
+      cursor = safeEnd;
+      return {
+        ...block,
+        startLocal: formatClockMinutesInTimeline(safeStart),
+        endLocal: formatClockMinutesInTimeline(safeEnd),
+        priorityRank: index + 1,
+      };
+    });
+    return {
+      ...baseDraft,
+      blocks,
+    };
+  };
+
+  const buildDailyTimelineOptions = (params: {
+    draft: MinimeTimelineDraft;
+    outputText: string;
+    source: "replan" | "fallback";
+  }): TimelineDraftOption[] => {
+    const optionA: TimelineDraftOption = {
+      option: "A",
+      title: "balanced",
+      outputText: params.outputText.trim()
+        ? params.outputText
+        : renderTimelineDraftAsOptionText({
+            option: "A",
+            title: "balanced",
+            draft: params.draft,
+          }),
+      source: params.source,
+      draft: params.draft,
+    };
+    const optionBDraft = reshapeTimelineDraft(params.draft, {
+      durationScale: 0.85,
+      gapMin: 5,
+    });
+    const optionCDraft = reshapeTimelineDraft(params.draft, {
+      durationScale: 1.15,
+      gapMin: 10,
+    });
+    const optionB: TimelineDraftOption = {
+      option: "B",
+      title: "focused",
+      outputText: renderTimelineDraftAsOptionText({
+        option: "B",
+        title: "focused",
+        draft: optionBDraft,
+      }),
+      source: params.source,
+      draft: optionBDraft,
+    };
+    const optionC: TimelineDraftOption = {
+      option: "C",
+      title: "buffered",
+      outputText: renderTimelineDraftAsOptionText({
+        option: "C",
+        title: "buffered",
+        draft: optionCDraft,
+      }),
+      source: params.source,
+      draft: optionCDraft,
+    };
+    return [optionA, optionB, optionC];
+  };
+
+  const formatTimelineOptionListText = (
+    options: TimelineDraftOption[],
+    attempt: number,
+    heading = "Plan options",
+  ): string => {
+    const sections = options.map((option) =>
+      [`Option ${option.option} (${option.title}):`, option.outputText].join("\n"),
+    );
+    return [
+      `${heading} (attempt ${attempt}):`,
+      "",
+      ...sections.flatMap((section, index) => (index > 0 ? ["", section] : [section])),
+      "",
+      "Select one option to apply. Only the selected option will be saved to timeline tables.",
+    ].join("\n");
+  };
+
+  const createTimelinePlanOptionsProposal = (params: {
+    workspace: MinimeWorkspaceRow;
+    basePlanId: string;
+    goal: string;
+    reasoning: InteractiveReasoningResult;
+    draft: MinimeTimelineDraft;
+    attempt: number;
+    createdAt: number;
+  }): PendingTimelineRescheduleProposal => {
+    const options = buildDailyTimelineOptions({
+      draft: params.draft,
+      outputText: params.reasoning.outputText,
+      source: params.reasoning.degraded ? "fallback" : "replan",
+    });
+    const proposal: PendingTimelineRescheduleProposal = {
+      id: randomUUID(),
+      workspaceId: params.workspace.id,
+      basePlanId: params.basePlanId,
+      addedTaskId: "daily-plan",
+      addedTaskTitle: "Daily planning options",
+      trigger: "sudden_task",
+      outputText: options[0]?.outputText ?? params.reasoning.outputText,
+      source: params.reasoning.degraded ? "fallback" : "replan",
+      draft: options[0]?.draft ?? params.draft,
+      draftOptions: options,
+      planGoal: params.goal,
+      attempt: params.attempt,
+      createdAt: params.createdAt,
+      expiresAt: params.createdAt + RESCHEDULE_PROPOSAL_TTL_MS,
+    };
+    const payload = toTimelinePlanOptionsPayload({
+      basePlanId: proposal.basePlanId,
+      goal: params.goal,
+      timezone: params.workspace.timezone ?? "UTC",
+      options,
+      attempt: params.attempt,
+    });
+    const reasoningRuns = dbModule.getRepositories().reasoning.runs;
+    if (!reasoningRuns.getById(params.workspace.id, params.reasoning.runId)) {
+      reasoningRuns.insert({
+        id: params.reasoning.runId,
+        workspace_id: params.workspace.id,
+        mode: "interactive",
+        goal: params.goal,
+        context_scope: "minimal_redacted",
+        status: params.reasoning.degraded ? "degraded" : "success",
+        fallback_used: params.reasoning.fallbackUsed ? 1 : 0,
+        latency_ms: typeof params.reasoning.latencyMs === "number" ? params.reasoning.latencyMs : null,
+        prompt_tokens: null,
+        completion_tokens: null,
+        created_at: params.createdAt,
+      });
+    }
+    upsertTimelineProposal({
+      id: proposal.id,
+      workspaceId: proposal.workspaceId,
+      runId: params.reasoning.runId,
+      payload,
+      status: "pending",
+      createdAt: proposal.createdAt,
+      expiresAt: proposal.expiresAt,
+      decidedAt: null,
+      appliedAt: null,
+    });
+    return proposal;
+  };
+
+  const createTimelineRescheduleProposal = async (params: {
+    workspace: MinimeWorkspaceRow;
+    basePlanId: string;
+    addedTask: MinimeTaskRow;
+    tasks: MinimeTaskRow[];
+    attempt: number;
+    trigger: TimelineRescheduleTrigger;
+    lateByMin?: number;
+    rejectedProposalId?: string;
+    persistProposal?: boolean;
+  }): Promise<PendingTimelineRescheduleProposal | null> => {
+    const timezone = params.workspace.timezone ?? "UTC";
+    const current = nowMs();
+    const localClock = getLocalClockInTimeline(timezone, current);
+    const profile = dbModule
+      .getRepositories()
+      .core.personalityProfiles.getByWorkspace(params.workspace.id);
+    const personalitySection = buildPersonalityGoalSection(profile);
+    const taskLines = buildTaskGoalLines(params.tasks);
+    const rejectionHint = params.rejectedProposalId
+      ? `The user rejected proposal ${params.rejectedProposalId}. Build a meaningfully different alternative.`
+      : "";
+    const triggerLines =
+      params.trigger === "delay_replan"
+        ? [
+            `Re-plan today's remaining schedule in timezone ${timezone}.`,
+            `Current local time: ${formatClockMinutesInTimeline(localClock.minutes)}.`,
+            `Delay trigger task: [${taskPrefix(params.addedTask.id)}] ${params.addedTask.title}.`,
+            typeof params.lateByMin === "number"
+              ? `Delay amount: ${params.lateByMin} minutes.`
+              : "",
+            rejectionHint,
+            "Keep the day realistic and practical. Preserve fixed constraints if present.",
+          ]
+        : [
+            `Reschedule today's plan in timezone ${timezone}.`,
+            `Current local time: ${formatClockMinutesInTimeline(localClock.minutes)}.`,
+            `New sudden task: [${taskPrefix(params.addedTask.id)}] ${params.addedTask.title}.`,
+            rejectionHint,
+            "Keep the day realistic and practical. Preserve fixed constraints if present.",
+          ];
+    const goal = [...triggerLines, ...personalitySection, "Open tasks:", ...taskLines]
+      .filter(Boolean)
+      .join("\n");
+    const reasoning = await deps.reasoning.runInteractiveReasoning({
+      workspaceId: params.workspace.id,
+      goal,
+    });
+    const draft = buildTimelineDraftFromPlanTextInTimeline({
+      dbModule,
+      workspace: params.workspace,
+      tasks: params.tasks,
+      outputText: reasoning.outputText,
+      createdAt: current,
+    });
+    if (!draft) {
+      return null;
+    }
+    const proposalId = randomUUID();
+    const proposal: PendingTimelineRescheduleProposal = {
+      id: proposalId,
+      workspaceId: params.workspace.id,
+      basePlanId: params.basePlanId,
+      addedTaskId: params.addedTask.id,
+      addedTaskTitle: params.addedTask.title,
+      trigger: params.trigger,
+      ...(typeof params.lateByMin === "number" ? { lateByMin: params.lateByMin } : {}),
+      outputText: reasoning.outputText,
+      source: reasoning.degraded ? "fallback" : "replan",
+      draft,
+      attempt: params.attempt,
+      createdAt: current,
+      expiresAt: current + RESCHEDULE_PROPOSAL_TTL_MS,
+    };
+    const reasoningRuns = dbModule.getRepositories().reasoning.runs;
+    if (!reasoningRuns.getById(params.workspace.id, reasoning.runId)) {
+      reasoningRuns.insert({
+        id: reasoning.runId,
+        workspace_id: params.workspace.id,
+        mode: "interactive",
+        goal,
+        context_scope: "minimal_redacted",
+        status: reasoning.degraded ? "degraded" : "success",
+        fallback_used: reasoning.fallbackUsed ? 1 : 0,
+        latency_ms: typeof reasoning.latencyMs === "number" ? reasoning.latencyMs : null,
+        prompt_tokens: null,
+        completion_tokens: null,
+        created_at: current,
+      });
+    }
+    if (params.persistProposal !== false) {
+      upsertTimelineProposal({
+        id: proposal.id,
+        workspaceId: proposal.workspaceId,
+        runId: reasoning.runId,
+        payload: toTimelineReschedulePayload(proposal),
+        status: "pending",
+        createdAt: proposal.createdAt,
+        expiresAt: proposal.expiresAt,
+        decidedAt: null,
+        appliedAt: null,
+      });
+    }
+    return proposal;
+  };
 
   const withGuards = (
     name: string,
@@ -648,11 +1381,24 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
         return { text: "Cannot resolve Telegram workspace context for this command." };
       }
 
+      const normalizedCommandName = name.trim().toLowerCase();
+      const workspaceDisabled = workspace.status === "disabled";
+      if (
+        workspaceDisabled &&
+        !DISABLED_READ_ONLY_COMMANDS.has(normalizedCommandName) &&
+        !DISABLED_BYPASS_COMMANDS.has(normalizedCommandName)
+      ) {
+        return { text: DISABLED_COMMAND_BLOCK_TEXT };
+      }
+
+      const shouldTrackIdempotency =
+        !workspaceDisabled || DISABLED_BYPASS_COMMANDS.has(normalizedCommandName);
+
       const idempotency = buildIdempotencyInfo({
         workspaceId: workspace.id,
         messageId: command.messageId,
       });
-      if (idempotency) {
+      if (idempotency && shouldTrackIdempotency) {
         const repos = dbModule.getRepositories();
         if (repos.core.idempotency.exists(workspace.id, idempotency.key)) {
           return {};
@@ -681,7 +1427,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
     description:
       "Create a task. Example: /add Finish report /due 2026-02-20 /p 1 /est 90 /tag work",
     acceptsArgs: true,
-    handler: withGuards("add", ({ workspace, args }) => {
+    handler: withGuards("add", async ({ workspace, args }) => {
       const parsed = parseAddArgs(args);
       if (!parsed) {
         return {
@@ -702,8 +1448,9 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
         created_at: now,
         updated_at: now,
       });
+      invalidatePlanReasoningCache(workspace.id);
       const shortId = taskPrefix(taskId);
-      return {
+      const baseReply: ReplyPayload = {
         text: `Added task [${shortId}] ${parsed.title}`,
         channelData: {
           telegram: {
@@ -711,6 +1458,435 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
           },
         },
       };
+
+      const timezone = workspace.timezone ?? "UTC";
+      const local = getLocalClockInTimeline(timezone, now);
+      const activePlan = resolveActivePlanForDateInTimeline(
+        dbModule,
+        workspace.id,
+        local.dateLocal,
+      );
+      if (!activePlan) {
+        return baseReply;
+      }
+
+      const addedTask = dbModule.getRepositories().core.tasks.getById(workspace.id, taskId);
+      if (!addedTask) {
+        return baseReply;
+      }
+      const openTasks = listOpenTasks(dbModule.getDatabase(), workspace.id).slice(
+        0,
+        MAX_TASKS_PREVIEW,
+      );
+      if (openTasks.length === 0) {
+        return baseReply;
+      }
+
+      const existingPendingTimelineProposal = listPendingTimelineProposals(workspace.id, now).find(
+        (row) =>
+          row.payload.kind === "timeline_reschedule_v1" &&
+          row.payload.basePlanId === activePlan.id &&
+          row.payload.addedTaskId === taskId,
+      );
+      if (existingPendingTimelineProposal) {
+        const payload = existingPendingTimelineProposal.payload;
+        if (payload.kind === "timeline_reschedule_v1") {
+          return {
+            text: [
+              `Added task [${shortId}] ${parsed.title}.`,
+              "",
+              `Pending schedule proposal already exists (attempt ${payload.attempt}):`,
+              payload.outputText,
+              "",
+              "Approve to apply this schedule update, or reject to generate another alternative.",
+            ].join("\n"),
+            channelData: {
+              telegram: {
+                buttons: buildTimelineProposalButtons(existingPendingTimelineProposal.id),
+              },
+            },
+          };
+        }
+      }
+
+      try {
+        const proposal = await createTimelineRescheduleProposal({
+          workspace,
+          basePlanId: activePlan.id,
+          addedTask,
+          tasks: openTasks,
+          attempt: 1,
+          trigger: "sudden_task",
+        });
+        if (!proposal) {
+          return {
+            ...baseReply,
+            text: `${baseReply.text}\n\nNo reschedule proposal could be generated right now.`,
+          };
+        }
+        const sourceNote =
+          proposal.source === "fallback" ? "\n[Reschedule used degraded fallback reasoning.]" : "";
+        return {
+          text: [
+            `Added task [${shortId}] ${parsed.title}.`,
+            "",
+            `Proposed schedule update (attempt ${proposal.attempt}):`,
+            proposal.outputText,
+            sourceNote,
+            "",
+            "Approve to apply this schedule update, or reject to generate another alternative.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          channelData: {
+            telegram: {
+              buttons: buildTimelineProposalButtons(proposal.id),
+            },
+          },
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        ctx.logger.warn(
+          `[minime] failed to generate reschedule proposal after /add ${taskId}: ${message}`,
+        );
+        return baseReply;
+      }
+    }),
+  };
+
+  const applyTimelineProposalCommand: MinimeRegisteredCommand = {
+    name: "minime_plan_approve",
+    description: "Internal Mini-Me command for schedule proposal approval",
+    acceptsArgs: true,
+    handler: withGuards("minime_plan_approve", ({ workspace, args }) => {
+      const parts = args
+        .trim()
+        .split(/\s+/)
+        .map((part) => part.trim())
+        .filter(Boolean);
+      const proposalId = parts[0] ?? "";
+      const selectedOption = normalizeTimelineOptionLabel(parts[1]);
+      if (!proposalId) {
+        return { text: "Missing schedule proposal id." };
+      }
+      const now = nowMs();
+      const proposal = getTimelineProposal(workspace.id, proposalId, now);
+      if (!proposal) {
+        return { text: "Schedule proposal not found. Please run /add or /plan again." };
+      }
+      if (proposal.status === "applied") {
+        return { text: "This schedule proposal was already applied." };
+      }
+      if (proposal.status === "rejected") {
+        return { text: "This schedule proposal was already rejected." };
+      }
+      if (proposal.status === "expired") {
+        return { text: "Schedule proposal expired. Please generate a new one." };
+      }
+      if (proposal.status !== "pending") {
+        return { text: "Schedule proposal is no longer actionable. Please generate a new one." };
+      }
+      if (proposal.expiresAt <= now) {
+        patchTimelineProposalStatus(workspace.id, proposalId, {
+          status: "expired",
+          decidedAt: now,
+        });
+        return { text: "Schedule proposal expired. Please generate a new one." };
+      }
+      const payload = proposal.payload;
+
+      if (payload.kind === "timeline_plan_options_v1") {
+        const referenceDraftDate = payload.options[0]?.draft.dateLocal;
+        if (payload.basePlanId && referenceDraftDate) {
+          const activePlan = resolveActivePlanForDateInTimeline(
+            dbModule,
+            workspace.id,
+            referenceDraftDate,
+          );
+          if (activePlan && activePlan.id !== payload.basePlanId) {
+            patchTimelineProposalStatus(workspace.id, proposalId, {
+              status: "rejected",
+              decidedAt: now,
+            });
+            return {
+              text: "This plan proposal is stale because your active plan already changed. Please run /plan again.",
+            };
+          }
+        }
+        const option =
+          (selectedOption
+            ? payload.options.find((entry) => entry.option === selectedOption)
+            : payload.options[0]) ?? null;
+        if (!option) {
+          return { text: "Invalid plan option. Choose A, B, or C." };
+        }
+        const applied = applyTimelineDraftAsActivePlanInTimeline({
+          dbModule,
+          workspaceId: workspace.id,
+          source: option.source === "fallback" ? "fallback" : "initial",
+          draft: option.draft,
+          createdAt: now,
+        });
+        dbModule.getRepositories().timeline.plans.patchById(workspace.id, applied.planId, {
+          selected_option: option.option,
+        });
+        invalidatePlanReasoningCache(workspace.id);
+        patchTimelineProposalStatus(workspace.id, proposalId, {
+          status: "applied",
+          decidedAt: now,
+          appliedAt: now,
+        });
+        const oldPlanId = applied.supersededPlanId ?? payload.basePlanId;
+        rejectPendingTimelineProposalsByBasePlan({
+          workspaceId: workspace.id,
+          basePlanId: oldPlanId,
+          keepProposalId: proposalId,
+          decidedAt: now,
+        });
+        if (oldPlanId) {
+          try {
+            dbModule.getRepositories().timeline.replans.insert({
+              id: randomUUID(),
+              workspace_id: workspace.id,
+              old_plan_id: oldPlanId,
+              new_plan_id: applied.planId,
+              trigger: "manual",
+              delay_min: null,
+              created_at: now,
+            });
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            ctx.logger.warn(`[minime] failed to write timeline_replans on plan apply: ${message}`);
+          }
+        }
+        return {
+          text: `Applied option ${option.option} with ${applied.blockCount} block(s) for ${applied.dateLocal}.`,
+          channelData: {
+            telegram: {
+              buttons: [[{ text: "Today", callback_data: "/today" }]],
+            },
+          },
+        };
+      }
+
+      if (payload.basePlanId) {
+        const activePlan = resolveActivePlanForDateInTimeline(
+          dbModule,
+          workspace.id,
+          payload.draft.dateLocal,
+        );
+        if (activePlan && activePlan.id !== payload.basePlanId) {
+          patchTimelineProposalStatus(workspace.id, proposalId, {
+            status: "rejected",
+            decidedAt: now,
+          });
+          return {
+            text: "This schedule proposal is stale because your active plan already changed. Please run /plan or /add again.",
+          };
+        }
+      }
+
+      const applied = applyTimelineDraftAsActivePlanInTimeline({
+        dbModule,
+        workspaceId: workspace.id,
+        source: payload.source,
+        draft: payload.draft,
+        createdAt: now,
+      });
+      invalidatePlanReasoningCache(workspace.id);
+      patchTimelineProposalStatus(workspace.id, proposalId, {
+        status: "applied",
+        decidedAt: now,
+        appliedAt: now,
+      });
+      const oldPlanId = applied.supersededPlanId ?? payload.basePlanId;
+      rejectPendingTimelineProposalsByBasePlan({
+        workspaceId: workspace.id,
+        basePlanId: oldPlanId,
+        keepProposalId: proposalId,
+        decidedAt: now,
+      });
+      try {
+        dbModule.getRepositories().timeline.replans.insert({
+          id: randomUUID(),
+          workspace_id: workspace.id,
+          old_plan_id: oldPlanId,
+          new_plan_id: applied.planId,
+          trigger: payload.trigger === "delay_replan" ? "delay" : "conflict",
+          delay_min: null,
+          created_at: now,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        ctx.logger.warn(`[minime] failed to write timeline_replans on approve: ${message}`);
+      }
+      return {
+        text: `Applied schedule update with ${applied.blockCount} block(s) for ${applied.dateLocal}.`,
+        channelData: {
+          telegram: {
+            buttons: [[{ text: "Today", callback_data: "/today" }]],
+          },
+        },
+      };
+    }),
+  };
+
+  const rejectTimelineProposalCommand: MinimeRegisteredCommand = {
+    name: "minime_plan_reject",
+    description: "Internal Mini-Me command for schedule proposal rejection",
+    acceptsArgs: true,
+    handler: withGuards("minime_plan_reject", async ({ workspace, args }) => {
+      const proposalId = args.trim();
+      if (!proposalId) {
+        return { text: "Missing schedule proposal id." };
+      }
+      const now = nowMs();
+      const proposal = getTimelineProposal(workspace.id, proposalId, now);
+      if (!proposal) {
+        return { text: "Schedule proposal not found. Please run /add or /plan again." };
+      }
+      if (proposal.status === "applied") {
+        return { text: "This schedule proposal was already applied." };
+      }
+      if (proposal.status === "rejected") {
+        return { text: "This schedule proposal was already rejected." };
+      }
+      if (proposal.status === "expired") {
+        return { text: "Schedule proposal expired. Please generate a new one." };
+      }
+      if (proposal.status !== "pending") {
+        return { text: "Schedule proposal is no longer actionable. Please generate a new one." };
+      }
+      if (proposal.expiresAt <= now) {
+        patchTimelineProposalStatus(workspace.id, proposalId, {
+          status: "expired",
+          decidedAt: now,
+        });
+        return { text: "Schedule proposal expired. Please generate a new one." };
+      }
+      patchTimelineProposalStatus(workspace.id, proposalId, {
+        status: "rejected",
+        decidedAt: now,
+      });
+      const payload = proposal.payload;
+
+      if (payload.kind === "timeline_plan_options_v1") {
+        if (payload.attempt >= MAX_TIMELINE_REPLAN_ATTEMPTS) {
+          return {
+            text: `Reached ${MAX_TIMELINE_REPLAN_ATTEMPTS} alternatives. Please update constraints and run /plan again.`,
+          };
+        }
+        const tasks = listOpenTasks(dbModule.getDatabase(), workspace.id).slice(0, MAX_TASKS_PREVIEW);
+        if (!payload.goal || tasks.length === 0) {
+          return { text: "Cannot generate another plan option set right now. Please run /plan." };
+        }
+        const regeneratedGoal = [
+          payload.goal,
+          `The user rejected proposal ${proposalId}. Build a meaningfully different schedule.`,
+        ].join("\n");
+        try {
+          const reasoning = await deps.reasoning.runInteractiveReasoning({
+            workspaceId: workspace.id,
+            goal: regeneratedGoal,
+          });
+          const draft = buildTimelineDraftFromPlanTextInTimeline({
+            dbModule,
+            workspace,
+            tasks,
+            outputText: reasoning.outputText,
+            createdAt: now,
+          });
+          if (!draft) {
+            return { text: "Could not generate a new plan option set. Please run /plan again." };
+          }
+          const nextProposal = createTimelinePlanOptionsProposal({
+            workspace,
+            basePlanId: payload.basePlanId,
+            goal: payload.goal,
+            reasoning,
+            draft,
+            attempt: payload.attempt + 1,
+            createdAt: now,
+          });
+          const options = nextProposal.draftOptions ?? [];
+          return {
+            text: [
+              "Previous plan option set rejected.",
+              "",
+              formatTimelineOptionListText(options, nextProposal.attempt, "New plan options"),
+            ].join("\n"),
+            channelData: {
+              telegram: {
+                buttons: buildTimelineProposalButtons(nextProposal.id, {
+                  optionLabels: options.map((entry) => entry.option),
+                }),
+              },
+            },
+          };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          ctx.logger.warn(`[minime] failed to regenerate plan options: ${message}`);
+          return { text: "Failed to generate another plan option set. Please run /plan." };
+        }
+      }
+
+      const activePlan = dbModule
+        .getRepositories()
+        .timeline.plans.getById(workspace.id, payload.basePlanId);
+      const tasks = listOpenTasks(dbModule.getDatabase(), workspace.id).slice(0, MAX_TASKS_PREVIEW);
+      const addedTask = dbModule
+        .getRepositories()
+        .core.tasks.getById(workspace.id, payload.addedTaskId);
+      if (!activePlan || !addedTask || tasks.length === 0) {
+        return { text: "Cannot generate another schedule proposal right now. Please run /plan." };
+      }
+      if (payload.attempt >= MAX_TIMELINE_REPLAN_ATTEMPTS) {
+        return {
+          text: `Reached ${MAX_TIMELINE_REPLAN_ATTEMPTS} alternatives. Please update constraints and run /plan again.`,
+        };
+      }
+
+      try {
+        const nextProposal = await createTimelineRescheduleProposal({
+          workspace,
+          basePlanId: activePlan.id,
+          addedTask,
+          tasks,
+          attempt: payload.attempt + 1,
+          trigger: payload.trigger,
+          ...(typeof payload.lateByMin === "number" ? { lateByMin: payload.lateByMin } : {}),
+          rejectedProposalId: proposalId,
+        });
+        if (!nextProposal) {
+          return { text: "Could not generate a new schedule alternative. Please run /plan." };
+        }
+        const sourceNote =
+          nextProposal.source === "fallback"
+            ? "\n[Alternative used degraded fallback reasoning.]"
+            : "";
+        return {
+          text: [
+            `Previous schedule proposal rejected.`,
+            "",
+            `New schedule update (attempt ${nextProposal.attempt}):`,
+            nextProposal.outputText,
+            sourceNote,
+            "",
+            "Approve to apply, or reject again to generate another alternative.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          channelData: {
+            telegram: {
+              buttons: buildTimelineProposalButtons(nextProposal.id),
+            },
+          },
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        ctx.logger.warn(`[minime] failed to regenerate schedule proposal: ${message}`);
+        return { text: "Failed to generate another schedule proposal. Please run /plan." };
+      }
     }),
   };
 
@@ -770,51 +1946,144 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
   const planCommand: MinimeRegisteredCommand = {
     name: "plan",
     description: "Generate a daily execution plan from reasoning orchestrator",
-    acceptsArgs: false,
-    handler: withGuards("plan", async ({ workspace, command }) => {
-      const tasks = listOpenTasks(dbModule.getDatabase(), workspace.id).slice(0, 5);
-      if (tasks.length === 0) {
-        return { text: "No open tasks to plan." };
+    acceptsArgs: true,
+    handler: withGuards("plan", async ({ workspace, command, args }) => {
+      const userBrief = args.trim();
+      const tasks = listOpenTasks(dbModule.getDatabase(), workspace.id).slice(0, 8);
+      if (!userBrief && tasks.length === 0) {
+        return {
+          text: "No open tasks to plan. Provide a day brief with /plan <your day constraints> or add tasks first with /add.",
+        };
       }
-      const goalLines = tasks.map((task, index) => {
-        const due =
-          typeof task.due_at === "number" ? new Date(task.due_at).toISOString() : "unscheduled";
-        const important = task.is_important === 1 ? "important" : "normal";
-        const estimate =
-          typeof task.estimate_min === "number" ? `${task.estimate_min}m` : "unknown";
-        return `${index + 1}. [${taskPrefix(task.id)}] ${task.title} | p${task.priority ?? 3} | ${important} | due ${due} | est ${estimate}`;
-      });
+      const profile = dbModule
+        .getRepositories()
+        .core.personalityProfiles.getByWorkspace(workspace.id);
+      const personalitySection = buildPersonalityGoalSection(profile);
+      const goalLines = buildTaskGoalLines(tasks);
       const goal = [
         `Create a practical plan for today in timezone ${workspace.timezone ?? "UTC"}.`,
         "Prioritize in-progress, urgent, and important tasks.",
-        "Open tasks:",
-        ...goalLines,
+        userBrief ? `User day brief: ${userBrief}` : "",
+        ...personalitySection,
+        tasks.length > 0
+          ? "Open tasks:\n" + goalLines.join("\n")
+          : "No pre-created open tasks. Build plan from user day brief only.",
       ].join("\n");
-      const reasoning = await deps.reasoning.runInteractiveReasoning({
-        workspaceId: workspace.id,
-        goal,
-      });
-      const degradeSuffix = reasoning.degraded
+      const current = nowMs();
+      const timezone = workspace.timezone ?? "UTC";
+      const local = getLocalClockInTimeline(timezone, current);
+      const activePlan = resolveActivePlanForDateInTimeline(dbModule, workspace.id, local.dateLocal);
+
+      const existingPendingPlanProposal = listPendingTimelineProposals(workspace.id, current).find(
+        (row) => row.payload.kind === "timeline_plan_options_v1" && row.payload.goal === goal,
+      );
+      const existingPendingPlanPayload = existingPendingPlanProposal?.payload ?? null;
+
+      let reasoning: InteractiveReasoningResult | null = null;
+      let timelineProposal: PendingTimelineRescheduleProposal | null = null;
+      if (existingPendingPlanPayload?.kind === "timeline_plan_options_v1" && existingPendingPlanProposal) {
+        timelineProposal = {
+          id: existingPendingPlanProposal.id,
+          workspaceId: workspace.id,
+          basePlanId: existingPendingPlanPayload.basePlanId,
+          addedTaskId: "daily-plan",
+          addedTaskTitle: "Daily planning options",
+          trigger: "sudden_task",
+          outputText: existingPendingPlanPayload.options[0]?.outputText ?? "",
+          source: existingPendingPlanPayload.options[0]?.source ?? "replan",
+          draft: existingPendingPlanPayload.options[0]?.draft ?? {
+            dateLocal: local.dateLocal,
+            timezone,
+            blocks: [],
+          },
+          draftOptions: existingPendingPlanPayload.options,
+          planGoal: existingPendingPlanPayload.goal,
+          attempt: existingPendingPlanPayload.attempt,
+          createdAt: existingPendingPlanProposal.createdAt,
+          expiresAt: existingPendingPlanProposal.expiresAt,
+        };
+      } else {
+        const cached = getPlanReasoningFromCache(workspace.id, goal, current);
+        const fromCache = Boolean(cached);
+        reasoning = cached ?? null;
+        if (!reasoning) {
+          reasoning = await deps.reasoning.runInteractiveReasoning({
+            workspaceId: workspace.id,
+            goal,
+          });
+          setPlanReasoningCache(workspace.id, goal, reasoning, current);
+        }
+        if (fromCache && reasoning.pendingActionProposalId) {
+          const pending = dbModule
+            .getRepositories()
+            .reasoning.actionProposals.getById(workspace.id, reasoning.pendingActionProposalId);
+          if (!pending || pending.status !== "pending") {
+            reasoning = {
+              ...reasoning,
+              pendingActionProposalId: undefined,
+              pendingActionCount: 0,
+            };
+            setPlanReasoningCache(workspace.id, goal, reasoning, current);
+          }
+        }
+
+        const draft = buildTimelineDraftFromPlanTextInTimeline({
+          dbModule,
+          workspace,
+          tasks,
+          outputText: reasoning.outputText,
+          createdAt: current,
+        });
+        if (!draft) {
+          return {
+            text: `${reasoning.outputText}\n\nCould not generate timeline options. Please refine constraints and run /plan again.`.trim(),
+          };
+        }
+
+        timelineProposal = createTimelinePlanOptionsProposal({
+          workspace,
+          basePlanId: activePlan?.id ?? "",
+          goal,
+          reasoning,
+          draft,
+          attempt: 1,
+          createdAt: current,
+        });
+      }
+
+      if (!timelineProposal || !timelineProposal.draftOptions || timelineProposal.draftOptions.length === 0) {
+        return { text: "Could not generate plan options. Please run /plan again." };
+      }
+
+      const degradeSuffix = reasoning?.degraded
         ? "\n\n[Reasoning degraded: deterministic fallback response.]"
         : "";
-      const pendingProposalSuffix = reasoning.pendingActionCount
-        ? `\n\nPending confirmation: ${reasoning.pendingActionCount} mutating action(s).`
-        : "";
+      const pendingProposalSuffix =
+        reasoning && reasoning.pendingActionCount
+          ? `\n\nPending confirmation: ${reasoning.pendingActionCount} mutating action(s).`
+          : "";
       const proposalButtons: Array<Array<{ text: string; callback_data: string }>> | undefined =
-        reasoning.pendingActionProposalId
-        ? [
-            [
-              {
-                text: "Confirm changes",
-                callback_data: `/minime_approve ${reasoning.pendingActionProposalId}`,
-              },
-              {
-                text: "Reject",
-                callback_data: `/minime_reject ${reasoning.pendingActionProposalId}`,
-              },
-            ],
-          ]
-        : undefined;
+        reasoning?.pendingActionProposalId
+          ? [
+              [
+                {
+                  text: "Confirm changes",
+                  callback_data: `/minime_approve ${reasoning.pendingActionProposalId}`,
+                },
+                {
+                  text: "Reject",
+                  callback_data: `/minime_reject ${reasoning.pendingActionProposalId}`,
+                },
+              ],
+            ]
+          : undefined;
+      const timelineButtons = buildTimelineProposalButtons(timelineProposal.id, {
+        optionLabels: timelineProposal.draftOptions.map((entry) => entry.option),
+      });
+      const timelineOptionsText = formatTimelineOptionListText(
+        timelineProposal.draftOptions,
+        timelineProposal.attempt,
+      );
       const decisionTask = tasks[0];
       let decisionPromptSuffix = "";
       let decisionButtons: Array<Array<{ text: string; callback_data: string }>> | undefined;
@@ -825,8 +2094,8 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
           taskId: decisionTask.id,
           telegramMessageId: parseTelegramMessageId(command.messageId),
           context: {
-            runId: reasoning.runId,
-            mode: reasoning.mode,
+            runId: reasoning?.runId ?? existingPendingPlanProposal?.runId ?? "timeline-plan",
+            mode: reasoning?.mode ?? "interactive",
           },
           optionA: {
             text: optionTexts.optionA,
@@ -864,16 +2133,17 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
         ];
         decisionPromptSuffix = `\n\nChoose decision strategy for [${taskIdPrefix}] ${decisionTask.title}: A / B / C / D`;
       }
-      const mergedButtons = [...(proposalButtons ?? []), ...(decisionButtons ?? [])];
+      const mergedButtons = [...(proposalButtons ?? []), ...timelineButtons, ...(decisionButtons ?? [])];
       return {
-        text: `${reasoning.outputText}${degradeSuffix}${pendingProposalSuffix}${decisionPromptSuffix}`.trim(),
-        channelData: mergedButtons.length > 0
-          ? {
-              telegram: {
-                buttons: mergedButtons,
-              },
-            }
-          : undefined,
+        text: `${timelineOptionsText}${degradeSuffix}${pendingProposalSuffix}${decisionPromptSuffix}`.trim(),
+        channelData:
+          mergedButtons.length > 0
+            ? {
+                telegram: {
+                  buttons: mergedButtons,
+                },
+              }
+            : undefined,
       };
     }),
   };
@@ -903,6 +2173,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
         updated_at: now,
         last_used_at: null,
       });
+      invalidatePlanReasoningCache(workspace.id);
       return {
         text: `Saved memory [${taskPrefix(memoryId)}].`,
       };
@@ -944,11 +2215,13 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
         };
       }
 
-      const now = nowMs();
-      for (const row of rows) {
-        dbModule.getRepositories().core.memories.patchById(workspace.id, row.id, {
-          last_used_at: now,
-        });
+      if (workspace.status !== "disabled") {
+        const now = nowMs();
+        for (const row of rows) {
+          dbModule.getRepositories().core.memories.patchById(workspace.id, row.id, {
+            last_used_at: now,
+          });
+        }
       }
 
       const lines = rows.map((row) =>
@@ -1000,6 +2273,13 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
           kind: "work",
         });
       });
+      invalidatePlanReasoningCache(workspace.id);
+      markTaskTimelineStartedInTimeline({
+        dbModule,
+        workspace,
+        taskId: task.id,
+        at: now,
+      });
       return {
         text: `Started [${taskPrefix(task.id)}] ${task.title}`,
         channelData: {
@@ -1015,7 +2295,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
     name: "done",
     description: "Complete a task by UUID prefix (e.g. /done 6f2c9a1e)",
     acceptsArgs: true,
-    handler: withGuards("done", ({ workspace, args }) => {
+    handler: withGuards("done", async ({ workspace, args }) => {
       const db = dbModule.getDatabase();
       const resolution = resolveTaskPrefix(db, workspace.id, args);
       if (resolution.status !== "matched") {
@@ -1049,6 +2329,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
           closeSegment.run(now, segment.id);
         }
       });
+      invalidatePlanReasoningCache(workspace.id);
       let outcomeScore: number | null = null;
       try {
         const outcome = deps.learning.recordTaskOutcome({
@@ -1063,21 +2344,112 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
         const message = err instanceof Error ? err.message : String(err);
         ctx.logger.warn(`[minime] outcome capture failed for task ${task.id}: ${message}`);
       }
-      const scoreSuffix = outcomeScore === null ? "" : ` | learning score ${outcomeScore.toFixed(2)}`;
+      const timelineResult = markTaskTimelineDoneInTimeline({
+        dbModule,
+        workspace,
+        taskId: task.id,
+        at: now,
+      });
+      let pendingReplanSuffix = "";
+      const replanDelayThreshold = Math.max(
+        0,
+        dbModule.getRepositories().timeline.schedulePrefs.getByWorkspace(workspace.id)
+          ?.replan_delay_threshold_min ?? DEFAULT_REPLAN_DELAY_THRESHOLD_MINUTES,
+      );
+      if (timelineResult && timelineResult.lateByMin >= replanDelayThreshold) {
+        const remainingTasks = listOpenTasks(dbModule.getDatabase(), workspace.id)
+          .filter((row) => row.id !== task.id)
+          .slice(0, 6);
+        const timezone = workspace.timezone ?? "UTC";
+        const localClock = getLocalClockInTimeline(timezone, now);
+        const activePlan = resolveActivePlanForDateInTimeline(
+          dbModule,
+          workspace.id,
+          localClock.dateLocal,
+        );
+        if (activePlan && remainingTasks.length > 0) {
+          try {
+            const proposal = await createTimelineRescheduleProposal({
+              workspace,
+              basePlanId: activePlan.id,
+              addedTask: task,
+              tasks: remainingTasks,
+              attempt: 1,
+              trigger: "delay_replan",
+              lateByMin: timelineResult.lateByMin,
+              persistProposal: false,
+            });
+            if (proposal) {
+              const applied = applyTimelineDraftAsActivePlanInTimeline({
+                dbModule,
+                workspaceId: workspace.id,
+                source: proposal.source,
+                draft: proposal.draft,
+                createdAt: now,
+              });
+              const oldPlanId = applied.supersededPlanId ?? proposal.basePlanId;
+              rejectPendingTimelineProposalsByBasePlan({
+                workspaceId: workspace.id,
+                basePlanId: oldPlanId,
+                keepProposalId: proposal.id,
+                decidedAt: now,
+              });
+              try {
+                dbModule.getRepositories().timeline.replans.insert({
+                  id: randomUUID(),
+                  workspace_id: workspace.id,
+                  old_plan_id: oldPlanId,
+                  new_plan_id: applied.planId,
+                  trigger: "delay",
+                  delay_min: timelineResult.lateByMin,
+                  created_at: now,
+                });
+              } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                ctx.logger.warn(`[minime] failed to write timeline_replans on auto-delay apply: ${message}`);
+              }
+              invalidatePlanReasoningCache(workspace.id);
+              const sourceNote =
+                proposal.source === "fallback"
+                  ? "\n[Auto-replan used degraded fallback reasoning.]"
+                  : "";
+              pendingReplanSuffix = [
+                `Schedule was delayed by ${timelineResult.lateByMin} minute(s).`,
+                "",
+                `Auto-applied schedule update (attempt ${proposal.attempt}):`,
+                proposal.outputText,
+                sourceNote,
+                "",
+                `New active plan has ${applied.blockCount} block(s) for ${applied.dateLocal}.`,
+              ].join("\n");
+            } else {
+              pendingReplanSuffix = `Schedule was delayed by ${timelineResult.lateByMin} minute(s), but no reschedule proposal could be generated right now.`;
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            ctx.logger.warn(`[minime] auto-reschedule failed after /done ${task.id}: ${message}`);
+            pendingReplanSuffix = `Schedule was delayed by ${timelineResult.lateByMin} minute(s), but auto-replan failed.`;
+          }
+        }
+      }
+      const scoreSuffix =
+        outcomeScore === null ? "" : ` | learning score ${outcomeScore.toFixed(2)}`;
+      const replanTextSuffix = pendingReplanSuffix ? `\n\n${pendingReplanSuffix}` : "";
+      const qualityButtons: Array<Array<{ text: string; callback_data: string }>> = [
+        [
+          { text: "Quality OK", callback_data: `/minime_quality ${taskPrefix(task.id)} ok` },
+          {
+            text: "Need Redo",
+            callback_data: `/minime_quality ${taskPrefix(task.id)} redo`,
+          },
+        ],
+        [{ text: "Today", callback_data: "/today" }],
+      ];
       return {
-        text: `Completed [${taskPrefix(task.id)}] ${task.title} (${actualMin} min)${scoreSuffix}.`,
+        text: `Completed [${taskPrefix(task.id)}] ${task.title} (${actualMin} min)${scoreSuffix}.${replanTextSuffix}`.trim(),
         channelData: {
           telegram: {
-            buttons: [
-              [
-                { text: "Quality OK", callback_data: `/minime_quality ${taskPrefix(task.id)} ok` },
-                {
-                  text: "Need Redo",
-                  callback_data: `/minime_quality ${taskPrefix(task.id)} redo`,
-                },
-              ],
-              [{ text: "Today", callback_data: "/today" }],
-            ],
+            buttons: qualityButtons,
           },
         },
       };
@@ -1132,6 +2504,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
         tz_source: "manual",
         updated_at: now,
       });
+      invalidatePlanReasoningCache(workspace.id);
       pendingTimezoneByWorkspace.delete(workspace.id);
       return {
         text: `Timezone updated to ${normalized}.`,
@@ -1165,6 +2538,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
       if (action === "delete") {
         repositories.core.workspaces.deleteById(workspace.id);
         pendingTimezoneByWorkspace.delete(workspace.id);
+        invalidatePlanReasoningCache(workspace.id);
         return {
           text: "All Mini-Me data for this workspace was deleted.",
           channelData: { telegram: { removeKeyboard: true } },
@@ -1243,7 +2617,9 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
         text: `Selected option ${parsed.choice} for [${taskPrefix(resolution.task.id)}] ${resolution.task.title}.`,
         channelData: {
           telegram: {
-            buttons: [[{ text: "Start task", callback_data: `/start ${taskPrefix(resolution.task.id)}` }]],
+            buttons: [
+              [{ text: "Start task", callback_data: `/start ${taskPrefix(resolution.task.id)}` }],
+            ],
           },
         },
       };
@@ -1319,6 +2695,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
           text: `Failed to apply proposal: ${result.error}`,
         };
       }
+      invalidatePlanReasoningCache(workspace.id);
       return {
         text: `Applied ${result.appliedActionCount} action(s) from proposal.`,
         channelData: { telegram: { removeKeyboard: true } },
@@ -1351,6 +2728,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
       if (result.status === "already_rejected") {
         return { text: "This proposal was already rejected." };
       }
+      invalidatePlanReasoningCache(workspace.id);
       return {
         text: "Proposal rejected.",
         channelData: { telegram: { removeKeyboard: true } },
@@ -1360,6 +2738,8 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
 
   const commands: MinimeRegisteredCommand[] = [
     addCommand,
+    applyTimelineProposalCommand,
+    rejectTimelineProposalCommand,
     todayCommand,
     weekCommand,
     planCommand,
@@ -1440,6 +2820,7 @@ export function createMinimeCommandEngine(ctx: MinimeModuleContext, deps: Minime
       tz_source: "location",
       updated_at: nowMs(),
     });
+    invalidatePlanReasoningCache(workspace.id);
     pendingTimezoneByWorkspace.delete(workspace.id);
 
     await ctx.runtime.channel.telegram.sendMessageTelegram(

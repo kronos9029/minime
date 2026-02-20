@@ -10,6 +10,7 @@ const MIGRATION_SEQUENCE = [
   "0007_unified_memory_store",
   "0008_reasoning_outputs",
   "0009_reasoning_action_proposals",
+  "0010_proposal_kind",
 ] as const;
 
 export type MinimeMigrationVersion = (typeof MIGRATION_SEQUENCE)[number];
@@ -398,6 +399,38 @@ CREATE INDEX IF NOT EXISTS idx_reasoning_action_proposals_expires_at
   ON reasoning_action_proposals (expires_at);
 `;
 
+const MIGRATION_0010_PROPOSAL_KIND_SQL = `
+UPDATE reasoning_action_proposals
+SET proposal_kind = 'timeline_reschedule_v1'
+WHERE proposal_kind = 'reasoning_actions_v1'
+  AND (
+    actions_json LIKE '%"kind":"timeline_reschedule_v1"%'
+    OR actions_json LIKE '%"kind": "timeline_reschedule_v1"%'
+  );
+
+CREATE INDEX IF NOT EXISTS idx_reasoning_action_proposals_workspace_kind_status_created
+  ON reasoning_action_proposals (workspace_id, proposal_kind, status, created_at DESC);
+`;
+
+type TableInfoRow = {
+  name: string;
+};
+
+function applyProposalKindMigration(db: DatabaseSync): void {
+  const tableInfo = db
+    .prepare("PRAGMA table_info(reasoning_action_proposals)")
+    .all() as TableInfoRow[];
+  const hasProposalKindColumn = tableInfo.some((column) => column.name === "proposal_kind");
+  if (!hasProposalKindColumn) {
+    db.exec(`
+      ALTER TABLE reasoning_action_proposals
+        ADD COLUMN proposal_kind TEXT NOT NULL DEFAULT 'reasoning_actions_v1'
+        CHECK (proposal_kind IN ('reasoning_actions_v1', 'timeline_reschedule_v1'));
+    `);
+  }
+  db.exec(MIGRATION_0010_PROPOSAL_KIND_SQL);
+}
+
 function createAgentMemoryEntriesTable(db: DatabaseSync): void {
   db.exec(
     `CREATE TABLE IF NOT EXISTS ${AGENT_MEMORY_ENTRIES_TABLE} (
@@ -484,6 +517,10 @@ const MINIME_MIGRATIONS: readonly MinimeMigration[] = [
   {
     version: "0009_reasoning_action_proposals",
     sql: MIGRATION_0009_REASONING_ACTION_PROPOSALS_SQL,
+  },
+  {
+    version: "0010_proposal_kind",
+    apply: applyProposalKindMigration,
   },
 ];
 

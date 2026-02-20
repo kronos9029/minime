@@ -33,12 +33,18 @@ async function createFixture() {
     error: (_message: string) => {},
     debug: (_message: string) => {},
   };
+  const sendMessageTelegram = vi.fn(async () => ({ messageId: "1", chatId: "1" }));
 
   const runtime = {
     state: {
       resolveStateDir: () => stateDir,
     },
-  } as MinimeModuleContext["runtime"];
+    channel: {
+      telegram: {
+        sendMessageTelegram,
+      },
+    },
+  } as unknown as MinimeModuleContext["runtime"];
 
   const api = {
     id: "minime",
@@ -54,7 +60,7 @@ async function createFixture() {
     db.close();
   });
 
-  return { stateDir, ctx, db, registerService };
+  return { stateDir, ctx, db, registerService, sendMessageTelegram };
 }
 
 function seedWorkspaceAndRuns(params: {
@@ -121,6 +127,7 @@ describe("minime services", () => {
       workspace_id: "ws-services",
       run_id: "run-old",
       mode: "interactive",
+      proposal_kind: "reasoning_actions_v1",
       actions_json: "[]",
       status: "pending",
       created_at: now - 1000,
@@ -133,6 +140,7 @@ describe("minime services", () => {
       workspace_id: "ws-services",
       run_id: "run-new",
       mode: "interactive",
+      proposal_kind: "reasoning_actions_v1",
       actions_json: "[]",
       status: "pending",
       created_at: now,
@@ -178,5 +186,85 @@ describe("minime services", () => {
     serviceModule.init();
     expect(fixture.registerService).toHaveBeenCalledTimes(1);
     expect(fixture.registerService).toHaveBeenCalledWith(serviceModule.service);
+  });
+
+  it("sends Start prompt when a scheduled action reaches its turn", async () => {
+    const now = Date.parse("2026-02-20T10:15:00Z");
+    const fixture = await createFixture();
+    const repos = fixture.db.getRepositories();
+
+    repos.core.workspaces.insert({
+      id: "ws-turn",
+      telegram_user_id: 777,
+      telegram_chat_id: 777,
+      timezone: "UTC",
+      status: "active",
+      created_at: now,
+      updated_at: now,
+      disabled_at: null,
+      deleted_at: null,
+    });
+    repos.core.tasks.insert({
+      id: "task-turn-0001",
+      workspace_id: "ws-turn",
+      title: "Prepare release checklist",
+      status: "todo",
+      created_at: now,
+      updated_at: now,
+    });
+    repos.timeline.plans.insert({
+      id: "plan-turn",
+      workspace_id: "ws-turn",
+      date_local: "2026-02-20",
+      timezone: "UTC",
+      source: "initial",
+      selected_option: null,
+      status: "active",
+      created_at: now,
+    });
+    repos.timeline.blocks.insert({
+      id: "block-turn",
+      timeline_plan_id: "plan-turn",
+      workspace_id: "ws-turn",
+      task_id: "task-turn-0001",
+      title: "Prepare release checklist",
+      start_local: "10:00",
+      end_local: "11:00",
+      block_kind: "task",
+      state: "planned",
+      created_at: now,
+      updated_at: now,
+    });
+
+    const serviceModule = createMinimeServicesModule(fixture.ctx, {
+      db: fixture.db,
+      now: () => now,
+      sweepIntervalMs: 60_000,
+      actionCheckIntervalMs: 60_000,
+    });
+
+    await serviceModule.service.start({
+      config: {} as OpenClawConfig,
+      stateDir: fixture.stateDir,
+      logger: fixture.ctx.logger,
+    });
+    await serviceModule.service.stop?.({
+      config: {} as OpenClawConfig,
+      stateDir: fixture.stateDir,
+      logger: fixture.ctx.logger,
+    });
+
+    expect(fixture.sendMessageTelegram).toHaveBeenCalledTimes(1);
+    expect(fixture.sendMessageTelegram).toHaveBeenCalledWith(
+      "telegram:777",
+      expect.stringContaining("It's time for"),
+      expect.objectContaining({
+        buttons: [
+          [
+            { text: "Start", callback_data: "/start task-tur" },
+          ],
+        ],
+      }),
+    );
   });
 });
